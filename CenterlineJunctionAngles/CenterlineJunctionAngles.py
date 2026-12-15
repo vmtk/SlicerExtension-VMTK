@@ -28,6 +28,9 @@ class CenterlineJunctionAngles(ScriptedLoadableModule):
 
 
 class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
+    # Slicer 5.13 (Slicer/Slicer#9410) can leave the node name out of a markup label.
+    labelFormatAvailable = hasattr(slicer.vtkMRMLMarkupsDisplayNode, "SetPropertiesLabelFormat")
+
     def __init__(self, parent=None):
         VTKObservationMixin.__init__(self)
         self._parameterNode = None
@@ -695,6 +698,21 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                     junctionAngleRayScale + junctionAngleRayScaleStep * index)
         return scales
 
+    def junctionAngleNodeName(self, junctionAngle):
+        """Name of the angle markup of a pair of branches.
+
+        Where Slicer can leave the name out of the label, the label shows the measurement
+        alone and the name says which pair of branches it measures, as a vector's name
+        says which branch. Older Slicer draws the label as the name, a colon and the
+        measurement, so there every angle is named 'Angle', which keeps the label short:
+        'Angle: 47.7°'.
+        """
+        if not self.labelFormatAvailable:
+            return _("Angle")
+        return _("Angle {bifurcation}: branches {branch1} and {branch2}").format(
+            bifurcation=junctionAngle["bifurcationGroupId"],
+            branch1=junctionAngle["branch1GroupId"], branch2=junctionAngle["branch2GroupId"])
+
     @staticmethod
     def _bifurcationBranchesByGroupId(bifurcations):
         branchesByGroupId = {}
@@ -735,14 +753,12 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             rayScale = rayScales[angleKey]
             ray1EndPosition = self._rayEndPosition(junctionAngle, "branch1Position", rayScale=rayScale)
             ray2EndPosition = self._rayEndPosition(junctionAngle, "branch2Position", rayScale=rayScale)
-            # Slicer draws the label of an angle as the name of the node, a colon, and the
-            # measurement, and offers no way to leave the name out, so the label reads
-            # 'Angle: 47.7'. Every node is given the same concise name once it is in the
-            # scene, which keeps that label short and keeps Slicer from numbering it. The
-            # node description is not used for the branch identity of a pair: Slicer
-            # rewrites it from the measurements. The identity is in the attributes below.
+            # The node is created unnamed and named once it is in the scene, which keeps
+            # Slicer from numbering the name when a tree is computed again. The node
+            # description is not used for the branch identity of a pair: Slicer rewrites
+            # it from the measurements. The identity is in the attributes below.
             angleNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsAngleNode", " ")
-            angleNode.SetName(_("Angle"))
+            angleNode.SetName(self.junctionAngleNodeName(junctionAngle))
             angleNode.CreateDefaultDisplayNodes()
             pointPositions = (ray1EndPosition, junctionAngle["junctionPosition"], ray2EndPosition)
             for position in pointPositions:
@@ -751,7 +767,12 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             for pointIndex in range(3):
                 angleNode.SetNthControlPointLabel(pointIndex, "")
             # The vectors carry the editing, so an angle is a read-only result. Locking it
-            # also keeps it out of picking, which keeps a large tree responsive.
+            # keeps it out of picking, which leaves its vectors free to be grabbed and keeps
+            # a large tree responsive. Slicer 5.13 would let the label of an angle be clicked
+            # if each point were locked instead, but the points, rays and label are then
+            # picked too: they cover the vector handles that lie along the rays and at the
+            # junction, and a drag that starts on them neither moves anything nor turns the
+            # view. Over a whole tree in view, the labels alone cover most of the handles.
             angleNode.SetLocked(True)
             angleNode.SetAttribute("CenterlineJunctionAngles", "1")
             angleNode.SetAttribute("CenterlineJunctionAngleMarkup", "1")
@@ -781,6 +802,9 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             displayNode.SetLineThickness(0.8)
             displayNode.SetPointLabelsVisibility(False)
             displayNode.SetPropertiesLabelVisibility(True)
+            if self.labelFormatAvailable:
+                # The label is the measurement alone; the name is for the Data module.
+                displayNode.SetPropertiesLabelFormat("%M")
             displayNode.SetTextScale(junctionAngleTextScale)
             displayNode.GetTextProperty().ShadowOn()
             displayNode.SetOccludedVisibility(True)
@@ -1400,7 +1424,8 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                      self.test_BifurcationVectorValidation,
                      self.test_BranchExtractionCache, self.test_BranchOrderHierarchy,
                      self.test_BranchOrderUsesCompleteTopology,
-                     self.test_MarkupAngleAnnotations, self.test_VectorDrivesAngle,
+                     self.test_MarkupAngleAnnotations, self.test_AngleMarkupLabel,
+                     self.test_VectorDrivesAngle,
                      self.test_ResetSelectedVector, self.test_SnapToCenterline,
                      self.test_SnapAlongSight, self.test_BranchPolylines,
                      self.test_VectorControlPointsSurviveDeletion,
@@ -1541,9 +1566,9 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
             self.assertEqual(node.GetNumberOfControlPoints(), 3)
             # An angle is a result of the vectors, so it is not edited directly.
             self.assertTrue(node.GetLocked())
+            self.assertAngleMarkupLabel(widget, node)
             self.assertTrue(node.GetDisplayNode().GetPropertiesLabelVisibility())
             self.assertFalse(node.GetDisplayNode().GetPointLabelsVisibility())
-            self.assertEqual(node.GetName(), _("Angle"))
             self.assertEqual(node.GetMeasurement("angle").GetPrintFormat(), "%3.1f°")
             expectedColor = [0.0, 0.0, 0.0]
             lookupTable.GetColor(float(node.GetAttribute("AngleDegrees")), expectedColor)
@@ -1557,6 +1582,53 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
             for node in angleNodes:
                 self.assertEqual(bool(node.GetDisplayNode().GetVisibility()),
                                  float(node.GetAttribute("AngleDegrees")) >= threshold)
+
+    def assertAngleMarkupLabel(self, widget, node):
+        """The name and the label of an angle, in either Slicer."""
+        displayNode = node.GetDisplayNode()
+        if widget.labelFormatAvailable:
+            # The label is the measurement alone, and the name says which pair it measures.
+            self.assertEqual(displayNode.GetPropertiesLabelFormat(), "%M")
+            self.assertEqual(node.GetName(), _("Angle {bifurcation}: branches {branch1} and {branch2}").format(
+                bifurcation=node.GetAttribute("BifurcationGroupId"),
+                branch1=node.GetAttribute("Branch1GroupId"), branch2=node.GetAttribute("Branch2GroupId")))
+            self.assertEqual(node.GetPropertiesLabelText(), "{:.1f}°".format(node.GetAngleDegrees()))
+        else:
+            # Slicer puts the name in the label, so the name is kept short.
+            self.assertEqual(node.GetName(), _("Angle"))
+            if hasattr(displayNode, "GetPropertiesLabelFormat"):
+                self.assertEqual(displayNode.GetPropertiesLabelFormat(), displayNode.GetDefaultPropertiesLabelFormat())
+                self.assertEqual(node.GetPropertiesLabelText(), "{}: {:.1f}°".format(_("Angle"), node.GetAngleDegrees()))
+
+    def test_AngleMarkupLabel(self):
+        """An angle label is its measurement where Slicer allows it, and it follows a moved vector.
+
+        Where Slicer offers the label format, the older label is checked as well, since it
+        is what Slicer 5.12 shows.
+        """
+        modes = [False]
+        if hasattr(slicer.vtkMRMLMarkupsDisplayNode, "SetPropertiesLabelFormat"):
+            modes.append(True)
+        for labelFormatAvailable in modes:
+            slicer.mrmlScene.Clear()
+            widget = CenterlineJunctionAnglesWidget()
+            try:
+                widget.labelFormatAvailable = labelFormatAvailable
+                widget.logic._bifurcationVectors = self.createBifurcationVectors()
+                junctionAngles = widget.logic.processJunctionAngles()
+                folder = widget._createSubjectHierarchyFolderNode("Annotations")
+                widget._createJunctionAngleGroupComponents(junctionAngles, widget.logic._bifurcationVectors, folder)
+                angleNodes = self.angleNodesByBranchGroupIdPair(widget)
+                self.assertEqual(len(angleNodes), 3)
+                for node in angleNodes.values():
+                    self.assertTrue(node.GetLocked())
+                    self.assertAngleMarkupLabel(widget, node)
+                # The label is the measurement Slicer recomputes, so it follows a moved vector.
+                self.vectorNodesByBranchGroupId(widget)["2"].SetNthControlPointPosition(1, 4.0, 0.0, 0.0)
+                self.assertAlmostEqual(angleNodes[("0", "2")].GetAngleDegrees(), 90.0, delta=0.01)
+                self.assertAngleMarkupLabel(widget, angleNodes[("0", "2")])
+            finally:
+                widget.cleanup()
 
     @staticmethod
     def vectorNodesByBranchGroupId(widget):
