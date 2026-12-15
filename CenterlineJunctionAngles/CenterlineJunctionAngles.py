@@ -37,7 +37,10 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self._branchOrderCheckboxes = {}
         self._updatingAnnotation = False
         self._vectorMarkupModifiedCallback = self.onVectorMarkupModified
+        self._vectorInteractionStartedCallback = self.onVectorInteractionStarted
+        self._vectorInteractionEndedCallback = self.onVectorInteractionEnded
         self._observedVectorMarkupIds = set()
+        self._interactingVectorMarkupIds = set()
         self._annotationIndex = None
         self._annotationIndexKey = None
         self._angleLookupTable = None
@@ -168,6 +171,10 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                 name=vectorNode.GetName()))
             self.restoreVectorControlPoints(vectorNode)
         self.addObserver(vectorNode, slicer.vtkMRMLMarkupsNode.PointModifiedEvent, self._vectorMarkupModifiedCallback)
+        self.addObserver(vectorNode, slicer.vtkMRMLMarkupsNode.PointStartInteractionEvent,
+                         self._vectorInteractionStartedCallback)
+        self.addObserver(vectorNode, slicer.vtkMRMLMarkupsNode.PointEndInteractionEvent,
+                         self._vectorInteractionEndedCallback)
         self._observedVectorMarkupIds.add(vectorNode.GetID())
 
     @vtk.calldata_type(vtk.VTK_OBJECT)
@@ -182,12 +189,20 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             return
         self.removeObserver(removedNode, slicer.vtkMRMLMarkupsNode.PointModifiedEvent,
                             self._vectorMarkupModifiedCallback)
+        self.removeObserver(removedNode, slicer.vtkMRMLMarkupsNode.PointStartInteractionEvent,
+                            self._vectorInteractionStartedCallback)
+        self.removeObserver(removedNode, slicer.vtkMRMLMarkupsNode.PointEndInteractionEvent,
+                            self._vectorInteractionEndedCallback)
         self._observedVectorMarkupIds.discard(removedNode.GetID())
+        self._interactingVectorMarkupIds.discard(removedNode.GetID())
 
     def releaseVectorObservations(self):
         """Stop following vectors that are no longer the ones the panel drives."""
-        self.removeObservers(self._vectorMarkupModifiedCallback)
+        for callback in (self._vectorMarkupModifiedCallback, self._vectorInteractionStartedCallback,
+                         self._vectorInteractionEndedCallback):
+            self.removeObservers(callback)
         self._observedVectorMarkupIds.clear()
+        self._interactingVectorMarkupIds.clear()
         self._annotationIndex = None
         self._branchPolyline = None
         self._branchPolylineKey = None
@@ -415,7 +430,9 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         """Follow a dragged branch vector into every angle measured from that branch.
 
         This runs for every move of a handle. The threshold is not reapplied here, so an
-        annotation does not disappear from under the cursor while it is being edited.
+        annotation does not disappear from under the cursor while it is being edited. The
+        table is rewritten once the handle is let go rather than on every move, which keeps
+        a drag responsive while a large table is shown.
         """
         if self._updatingAnnotation or vectorNode.GetNumberOfDefinedControlPoints(True) != 2:
             return
@@ -425,10 +442,127 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                 self.snapDraggedHandleToCenterline(vectorNode)
             angleNodesByBranch, vectorNodeByBranch = self.annotationIndex()
             branchKey = (vectorNode.GetAttribute("BifurcationGroupId"), vectorNode.GetAttribute("BranchGroupId"))
-            for angleNode in angleNodesByBranch.get(branchKey, ()):
+            angleNodes = angleNodesByBranch.get(branchKey, [])
+            for angleNode in angleNodes:
                 self.updateAngleFromVectors(angleNode, vectorNodeByBranch)
+            if vectorNode.GetID() not in self._interactingVectorMarkupIds:
+                self.updateJunctionAnglesTableRows(angleNodes, vectorNodeByBranch)
         finally:
             self._updatingAnnotation = False
+
+    def onVectorInteractionStarted(self, vectorNode, event=None):
+        """A handle is held: its angles follow every move, and the table waits for it to be let go."""
+        self._interactingVectorMarkupIds.add(vectorNode.GetID())
+
+    def onVectorInteractionEnded(self, vectorNode, event=None):
+        """A handle has been let go, so the measurement it now gives is written into the table."""
+        self._interactingVectorMarkupIds.discard(vectorNode.GetID())
+        angleNodesByBranch, vectorNodeByBranch = self.annotationIndex()
+        branchKey = (vectorNode.GetAttribute("BifurcationGroupId"), vectorNode.GetAttribute("BranchGroupId"))
+        self.updateJunctionAnglesTableRows(angleNodesByBranch.get(branchKey, []), vectorNodeByBranch)
+
+    @staticmethod
+    def vectorMoved(vectorNode):
+        """Whether either end of a bifurcation vector is away from where the centerline put it."""
+        values = [float(value) for value in (vectorNode.GetAttribute("GeneratedControlPointPositions") or "").split()]
+        if len(values) != 6 or vectorNode.GetNumberOfControlPoints() < 2:
+            return False
+        return any(math.dist(vectorNode.GetNthControlPointPositionWorld(pointIndex),
+                             values[3 * pointIndex:3 * pointIndex + 3]) > movedVectorTolerance
+                   for pointIndex in range(2))
+
+    @staticmethod
+    def junctionAnglesTableNode(outputSetId):
+        """The results table of a computation, which carries its output set ID as an attribute."""
+        if not outputSetId:
+            return None
+        for tableNode in slicer.util.getNodesByClass("vtkMRMLTableNode"):
+            if (tableNode.GetAttribute("CenterlineJunctionAngles") == "1"
+                    and tableNode.GetAttribute("OutputSetId") == outputSetId):
+                return tableNode
+        return None
+
+    def junctionAngleRowValues(self, angleNode, vectorNodeByBranch):
+        """The values of the table row of an angle, from its two branch vectors as they are now.
+
+        Every column that depends on the direction of a branch is measured again, as VMTK
+        measured it, from the two vectors; the junction position and the reference system
+        of the bifurcation stay as they were computed. A pair whose two vectors are both
+        where the centerline put them gets back the values computed first, exactly, and is
+        not 'Edited'. A table computed before the reference system was stored on the angles
+        has no plane to measure against, so the plane angles of an edited row are left empty
+        (NaN) there. Returns None when a vector of the pair is missing or has no direction.
+        """
+        bifurcationGroupId = angleNode.GetAttribute("BifurcationGroupId")
+        vectorNodes = [vectorNodeByBranch.get((bifurcationGroupId, angleNode.GetAttribute(branchAttribute)))
+                       for branchAttribute in ("Branch1GroupId", "Branch2GroupId")]
+        if None in vectorNodes:
+            return None
+        if not any(self.vectorMoved(vectorNode) for vectorNode in vectorNodes):
+            values = {columnName: float(angleNode.GetAttribute("Generated" + columnName))
+                      for columnName in directionDependentColumnNames}
+            values[editedColumnName] = 0
+            return values
+        directions = [self.branchDirectionOfVector(vectorNode)[0] for vectorNode in vectorNodes]
+        if None in directions:
+            return None
+        values = {"AngleDegrees": math.degrees(vtk.vtkMath.AngleBetweenVectors(*directions)),
+                  editedColumnName: 1}
+        normal = [float(value) for value in (angleNode.GetAttribute("BifurcationNormal") or "").split()]
+        upNormal = [float(value) for value in (angleNode.GetAttribute("BifurcationUpNormal") or "").split()]
+        if len(normal) == 3 and len(upNormal) == 3:
+            (inPlane1, outOfPlane1), (inPlane2, outOfPlane2) = [
+                self.logic.branchPlaneAngles(direction, normal, upNormal) for direction in directions]
+            values["InPlaneAngleDegrees"] = abs(self.logic.wrapAngleDegrees(inPlane1 - inPlane2))
+            values["Branch1OutOfPlaneAngleDegrees"] = outOfPlane1
+            values["Branch2OutOfPlaneAngleDegrees"] = outOfPlane2
+        else:
+            for columnName in directionDependentColumnNames[1:]:
+                values[columnName] = float("nan")
+        return values
+
+    def updateJunctionAnglesTableRows(self, angleNodes, vectorNodeByBranch):
+        """Rewrite the table rows of these angles from their branch vectors as they are now.
+
+        The table is the record of the measurement that is saved with the scene and
+        exported, so it follows a corrected vector, and its 'Edited' column tells a
+        corrected row from one VMTK computed. The values computed first are kept on each
+        angle, which is what lets a reset vector give them back exactly; a table from an
+        older version has them taken from its row before the row is first rewritten.
+        """
+        if not angleNodes:
+            return
+        tableNode = self.junctionAnglesTableNode(angleNodes[0].GetAttribute("OutputSetId"))
+        if tableNode is None:
+            return
+        table = tableNode.GetTable()
+        keyColumns = [table.GetColumnByName(columnName)
+                      for columnName in ("BifurcationGroupId", "Branch1GroupId", "Branch2GroupId")]
+        valueColumns = {columnName: table.GetColumnByName(columnName) for columnName in directionDependentColumnNames}
+        if None in keyColumns or None in valueColumns.values():
+            return
+        rowsByPair = {tuple(str(column.GetValue(rowIndex)) for column in keyColumns): rowIndex
+                      for rowIndex in range(table.GetNumberOfRows())}
+        wasModifying = tableNode.StartModify()
+        try:
+            editedColumn = self.logic.editedColumn(tableNode)
+            for angleNode in angleNodes:
+                rowIndex = rowsByPair.get(tuple(angleNode.GetAttribute(attribute) for attribute
+                                                in ("BifurcationGroupId", "Branch1GroupId", "Branch2GroupId")))
+                if rowIndex is None:
+                    continue
+                for columnName, column in valueColumns.items():
+                    if angleNode.GetAttribute("Generated" + columnName) is None:
+                        angleNode.SetAttribute("Generated" + columnName, str(column.GetValue(rowIndex)))
+                values = self.junctionAngleRowValues(angleNode, vectorNodeByBranch)
+                if values is None:
+                    continue
+                for columnName, column in valueColumns.items():
+                    column.SetValue(rowIndex, values[columnName])
+                editedColumn.SetValue(rowIndex, values[editedColumnName])
+            table.Modified()
+        finally:
+            tableNode.EndModify(wasModifying)
 
     def onResetSelectedVector(self):
         """Put an edited branch vector back where the centerline put it, angles included."""
@@ -449,6 +583,8 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             self.restoreVectorControlPoints(selectedNode)
         finally:
             self._updatingAnnotation = False
+        # The vector is put back by the button, not held, so its table rows are rewritten now.
+        self._interactingVectorMarkupIds.discard(selectedNode.GetID())
         self.onVectorMarkupModified(selectedNode)
         minimumAngle = self.ui.minimumAngleSpinBox.value
         angleNodesByBranch, vectorNodeByBranch = self.annotationIndex()
@@ -734,6 +870,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             # Keep the lookup table well-defined when every measurement is equal.
             scalarRange = (max(0.0, scalarRange[0] - 0.5), min(180.0, scalarRange[1] + 0.5))
         branchesByGroupId = self._bifurcationBranchesByGroupId(bifurcations)
+        bifurcationsByGroupId = {bifurcation["bifurcationGroupId"]: bifurcation for bifurcation in bifurcations}
         branchPolylines = self.logic.branchPolylines()
         lookupTable = self.angleLookupTable(*scalarRange)
         rayScales = self._junctionMarkupRayScales(junctionAngles)
@@ -789,6 +926,17 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             angleNode.SetAttribute("GeneratedControlPointPositions", " ".join(
                 str(coordinate) for position in pointPositions for coordinate in position))
             angleNode.SetAttribute("GeneratedAngleDegrees", str(junctionAngle["angleDegrees"]))
+            angleNode.SetAttribute("GeneratedInPlaneAngleDegrees", str(junctionAngle["inPlaneAngleDegrees"]))
+            angleNode.SetAttribute("GeneratedBranch1OutOfPlaneAngleDegrees",
+                                   str(junctionAngle["branch1OutOfPlaneAngleDegrees"]))
+            angleNode.SetAttribute("GeneratedBranch2OutOfPlaneAngleDegrees",
+                                   str(junctionAngle["branch2OutOfPlaneAngleDegrees"]))
+            # The reference system of the bifurcation travels with the angle, so that the plane
+            # angles of a corrected pair can be measured again after the scene is reopened.
+            bifurcation = bifurcationsByGroupId.get(junctionAngle["bifurcationGroupId"])
+            if bifurcation is not None:
+                angleNode.SetAttribute("BifurcationNormal", " ".join(str(value) for value in bifurcation["normal"]))
+                angleNode.SetAttribute("BifurcationUpNormal", " ".join(str(value) for value in bifurcation["upNormal"]))
             angleNode.SetAttribute("RayScale", str(rayScale))
             measurement = angleNode.GetMeasurement("angle")
             if measurement:
@@ -816,7 +964,6 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             vectorBranchOrders[(bifurcationGroupId, junctionAngle["branch1GroupId"])] = branchOrder
             vectorBranchOrders[(bifurcationGroupId, junctionAngle["branch2GroupId"])] = branchOrder
 
-        bifurcationsByGroupId = {bifurcation["bifurcationGroupId"]: bifurcation for bifurcation in bifurcations}
         for branchKey in sorted(vectorBranchOrders):
             branch = branchesByGroupId.get(branchKey)
             bifurcation = bifurcationsByGroupId.get(branchKey[0])
@@ -1389,7 +1536,57 @@ class CenterlineJunctionAnglesLogic(ScriptedLoadableModuleLogic):
                                                                 " bifurcation plane"))
         for columnName in ["Branch1OutOfPlaneAngleDegrees", "Branch2OutOfPlaneAngleDegrees"]:
             tableNode.SetColumnDescription(columnName, _("Angle between the branch and the bifurcation plane"))
+        self.editedColumn(tableNode)
         tableNode.GetTable().Modified()
+
+    @staticmethod
+    def editedColumn(tableNode):
+        """The 'Edited' column of a junction angles table, added with every row unedited where it is missing.
+
+        A table from an older version has no such column until one of its vectors is moved.
+        """
+        table = tableNode.GetTable()
+        column = table.GetColumnByName(editedColumnName)
+        if column is None:
+            column = vtk.vtkIntArray()
+            column.SetName(editedColumnName)
+            column.SetNumberOfValues(table.GetNumberOfRows())
+            column.Fill(0)
+            table.AddColumn(column)
+            tableNode.SetColumnDescription(editedColumnName, _(
+                "1 where a bifurcation vector of the pair has been moved from where the centerline put it:"
+                " the angles of the row are then measured from the moved vectors"))
+        return column
+
+    @staticmethod
+    def branchPlaneAngles(direction, normal, upNormal):
+        """In-plane and out-of-plane angles of an outward branch direction, in degrees.
+
+        These are the 'InPlaneBifurcationVectorAngles' and 'OutOfPlaneBifurcationVectorAngles'
+        of vtkvmtkCenterlineBifurcationVectors, computed the same way: the in-plane angle is
+        the angle from 'UpNormal' of the direction projected onto the bifurcation plane, signed
+        about the plane 'Normal', and the out-of-plane angle is the angle between the direction
+        and the plane. Measured on a direction that points away from the bifurcation, they come
+        out as this module stores them, with the in-plane angle of a parent branch turned by
+        180 degrees and the sign of its out-of-plane angle reversed.
+        """
+        def angleBetweenNormals(first, second):
+            # As vtkvmtkMath::AngleBetweenNormals, which stays accurate near 0 and 180 degrees.
+            return 2.0 * math.atan2(vtk.vtkMath.Norm([first[i] - second[i] for i in range(3)]),
+                                    vtk.vtkMath.Norm([first[i] + second[i] for i in range(3)]))
+
+        dot = vtk.vtkMath.Dot(direction, normal)
+        inPlaneDirection = [direction[i] - dot * normal[i] for i in range(3)]
+        vtk.vtkMath.Normalize(inPlaneDirection)
+        unitDirection = list(direction)
+        vtk.vtkMath.Normalize(unitDirection)
+        inPlaneAngle = angleBetweenNormals(inPlaneDirection, upNormal)
+        cross = [0.0, 0.0, 0.0]
+        vtk.vtkMath.Cross(inPlaneDirection, upNormal, cross)
+        if vtk.vtkMath.Dot(cross, normal) < 0.0:
+            inPlaneAngle = -inPlaneAngle
+        outOfPlaneAngle = math.pi / 2.0 - angleBetweenNormals(unitDirection, normal)
+        return math.degrees(inPlaneAngle), math.degrees(outOfPlaneAngle)
 
     @staticmethod
     def junctionAnglePairType(branch1Role, branch2Role):
@@ -1425,7 +1622,8 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                      self.test_BranchExtractionCache, self.test_BranchOrderHierarchy,
                      self.test_BranchOrderUsesCompleteTopology,
                      self.test_MarkupAngleAnnotations, self.test_AngleMarkupLabel,
-                     self.test_VectorDrivesAngle,
+                     self.test_VectorDrivesAngle, self.test_VectorEditUpdatesTable,
+                     self.test_VectorEditUpdatesOlderTable, self.test_PlaneAnglesOfATiltedJunction,
                      self.test_ResetSelectedVector, self.test_SnapToCenterline,
                      self.test_SnapAlongSight, self.test_BranchPolylines,
                      self.test_VectorControlPointsSurviveDeletion,
@@ -1641,15 +1839,172 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                 for node, control in widget.annotationDisplayNodes()
                 if node.GetAttribute("CenterlineJunctionAngleMarkup") == "1"}
 
-    def bifurcationAnnotationWidget(self, childAngles=(30.0, -40.0), branchPolylines=None):
+    def bifurcationAnnotationWidget(self, childAngles=(30.0, -40.0), branchPolylines=None, withTable=False):
+        """Annotations of one bifurcation, and its results table as Compute makes it if asked for."""
         widget = CenterlineJunctionAnglesWidget()
         widget.logic = CenterlineJunctionAnglesLogic()
         widget.logic._bifurcationVectors = self.createBifurcationVectors(childAngles=childAngles)
         widget.logic._branchPolylines = branchPolylines
         junctionAngles = widget.logic.processJunctionAngles()
+        outputSetId = ""
+        if withTable:
+            tableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode", "Junction angles")
+            outputSetId = tableNode.GetID()
+            tableNode.SetAttribute("CenterlineJunctionAngles", "1")
+            tableNode.SetAttribute("OutputSetId", outputSetId)
+            widget.logic.populateJunctionAnglesTable(tableNode, junctionAngles)
         folder = widget._createSubjectHierarchyFolderNode("Annotations")
-        widget._createJunctionAngleGroupComponents(junctionAngles, widget.logic._bifurcationVectors, folder)
+        widget._createJunctionAngleGroupComponents(junctionAngles, widget.logic._bifurcationVectors, folder,
+                                                   outputSetId)
         return widget
+
+    @staticmethod
+    def junctionAngleTableRows(tableNode):
+        """The direction-dependent values and the edited mark of every row of a table, by pair of branches."""
+        table = tableNode.GetTable()
+        rows = {}
+        for rowIndex in range(table.GetNumberOfRows()):
+            pair = (str(table.GetValueByName(rowIndex, "Branch1GroupId").ToInt()),
+                    str(table.GetValueByName(rowIndex, "Branch2GroupId").ToInt()))
+            rows[pair] = {columnName: table.GetValueByName(rowIndex, columnName).ToDouble()
+                          for columnName in directionDependentColumnNames}
+            editedColumn = table.GetColumnByName("Edited")
+            rows[pair]["Edited"] = editedColumn.GetValue(rowIndex) if editedColumn is not None else None
+        return rows
+
+    def assertTableRow(self, row, expected, edited):
+        for columnName, value in zip(directionDependentColumnNames, expected):
+            if value is None:
+                self.assertTrue(math.isnan(row[columnName]), columnName)
+            else:
+                self.assertAlmostEqual(row[columnName], value, places=6, msg=columnName)
+        self.assertEqual(row["Edited"], edited)
+
+    def test_VectorEditUpdatesTable(self):
+        """A moved vector rewrites the table rows of its pairs, marks them, and a reset puts them back."""
+        widget = self.bifurcationAnnotationWidget(withTable=True)
+        try:
+            vectorNodes = self.vectorNodesByBranchGroupId(widget)
+            angleNodes = self.angleNodesByBranchGroupIdPair(widget)
+            tableNode = widget.junctionAnglesTableNode(angleNodes[("0", "2")].GetAttribute("OutputSetId"))
+            self.assertIsNotNone(tableNode)
+            computedRows = self.junctionAngleTableRows(tableNode)
+            self.assertTableRow(computedRows[("0", "2")], (150.0, 150.0, 0.0, 0.0), 0)
+
+            # Branch 2 turned to +R in the bifurcation plane: 90 degrees from the parent, 130 from branch 3.
+            vectorNodes["2"].SetNthControlPointPosition(1, 4.0, 0.0, 0.0)
+            rows = self.junctionAngleTableRows(tableNode)
+            self.assertTableRow(rows[("0", "2")], (90.0, 90.0, 0.0, 0.0), 1)
+            self.assertTableRow(rows[("2", "3")], (130.0, 130.0, 0.0, 0.0), 1)
+            # The pair without branch 2 keeps its values, unmarked.
+            self.assertEqual(rows[("0", "3")], computedRows[("0", "3")])
+            # The table holds what the label shows.
+            for pair in (("0", "2"), ("2", "3")):
+                self.assertAlmostEqual(rows[pair]["AngleDegrees"], angleNodes[pair].GetAngleDegrees(), places=6)
+
+            # Branch 3 lifted out of the bifurcation plane by 45 degrees, at its in-plane angle of -40.
+            direction3 = self.branchDirection(-40.0)
+            vectorNodes["3"].SetNthControlPointPosition(1, 4.0 * direction3[0], 4.0 * direction3[1], 4.0)
+            lifted = [direction3[0], direction3[1], 1.0]
+            parentAngle = math.degrees(vtk.vtkMath.AngleBetweenVectors([0.0, -1.0, 0.0], lifted))
+            branch2Angle = math.degrees(vtk.vtkMath.AngleBetweenVectors([1.0, 0.0, 0.0], lifted))
+            rows = self.junctionAngleTableRows(tableNode)
+            self.assertTableRow(rows[("0", "3")], (parentAngle, 140.0, 0.0, 45.0), 1)
+            self.assertTableRow(rows[("2", "3")], (branch2Angle, 130.0, 0.0, 45.0), 1)
+
+            # While a handle is held, its angles follow and the table waits for it to be let go.
+            heldRow = rows[("0", "2")]
+            vectorNodes["2"].InvokeEvent(slicer.vtkMRMLMarkupsNode.PointStartInteractionEvent)
+            vectorNodes["2"].SetNthControlPointPosition(1, 0.0, 4.0, 0.0)
+            self.assertAlmostEqual(angleNodes[("0", "2")].GetAngleDegrees(), 180.0, delta=0.01)
+            self.assertEqual(self.junctionAngleTableRows(tableNode)[("0", "2")], heldRow)
+            vectorNodes["2"].InvokeEvent(slicer.vtkMRMLMarkupsNode.PointEndInteractionEvent)
+            self.assertTableRow(self.junctionAngleTableRows(tableNode)[("0", "2")], (180.0, 180.0, 0.0, 0.0), 1)
+
+            # A reset vector gives its pairs back exactly as computed; a pair stays marked while
+            # its other vector is still moved.
+            infoDisplay = slicer.util.infoDisplay
+            slicer.util.infoDisplay = lambda *args, **keywordArguments: self.fail("No vector was selected")
+            try:
+                vectorNodes["2"].SetNthControlPointSelected(1, True)
+                widget.onResetSelectedVector()
+                rows = self.junctionAngleTableRows(tableNode)
+                self.assertEqual(rows[("0", "2")], computedRows[("0", "2")])
+                self.assertEqual(rows[("2", "3")]["Edited"], 1)
+                vectorNodes["2"].SetNthControlPointSelected(1, False)
+                vectorNodes["3"].SetNthControlPointSelected(1, True)
+                widget.onResetSelectedVector()
+            finally:
+                slicer.util.infoDisplay = infoDisplay
+            self.assertEqual(self.junctionAngleTableRows(tableNode), computedRows)
+        finally:
+            widget.cleanup()
+
+    def test_VectorEditUpdatesOlderTable(self):
+        """A table and angles from before the 'Edited' column follow a moved vector as far as they can."""
+        widget = self.bifurcationAnnotationWidget(withTable=True)
+        try:
+            vectorNodes = self.vectorNodesByBranchGroupId(widget)
+            angleNodes = self.angleNodesByBranchGroupIdPair(widget)
+            tableNode = widget.junctionAnglesTableNode(angleNodes[("0", "2")].GetAttribute("OutputSetId"))
+            # What an older version left: no edited mark, no reference system and no first
+            # plane angles on the angles.
+            tableNode.GetTable().RemoveColumnByName("Edited")
+            for angleNode in angleNodes.values():
+                for attribute in ("BifurcationNormal", "BifurcationUpNormal", "GeneratedInPlaneAngleDegrees",
+                                  "GeneratedBranch1OutOfPlaneAngleDegrees", "GeneratedBranch2OutOfPlaneAngleDegrees"):
+                    angleNode.RemoveAttribute(attribute)
+            computedRows = self.junctionAngleTableRows(tableNode)
+
+            vectorNodes["2"].SetNthControlPointPosition(1, 4.0, 0.0, 0.0)
+            rows = self.junctionAngleTableRows(tableNode)
+            # The angle is measured again; with no plane to measure against, the plane angles are left empty.
+            self.assertTableRow(rows[("0", "2")], (90.0, None, None, None), 1)
+            self.assertTableRow(rows[("0", "3")], (140.0, 140.0, 0.0, 0.0), 0)
+
+            vectorNodes["2"].SetNthControlPointSelected(1, True)
+            widget.onResetSelectedVector()
+            rows = self.junctionAngleTableRows(tableNode)
+            for pair, row in computedRows.items():
+                row["Edited"] = 0
+                self.assertEqual(rows[pair], row)
+        finally:
+            widget.cleanup()
+
+    def test_PlaneAnglesOfATiltedJunction(self):
+        """The plane angles measured again from a vector are the ones VMTK measures."""
+        vesselRadius = 3.0
+        junctionPosition = [0.0, 0.0, 0.0]
+        inletPosition = [0.0, -40.0, 0.0]
+        tilted = self.branchDirection(-40.0)
+        tilted = [component * math.cos(math.radians(35.0)) for component in tilted[:2]] + [math.sin(math.radians(35.0))]
+        childEndPositions = [[component * 40.0 for component in direction]
+                             for direction in (self.branchDirection(30.0), tilted)]
+        surfacePolyData = self.createTubeSurface(
+            [(inletPosition, junctionPosition, vesselRadius)]
+            + [(junctionPosition, childEndPosition, vesselRadius) for childEndPosition in childEndPositions])
+        import ExtractCenterline
+        extractCenterlineLogic = ExtractCenterline.ExtractCenterlineLogic()
+        endPointsMarkupsNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", "Endpoints")
+        for position in [inletPosition] + childEndPositions:
+            endPointsMarkupsNode.AddControlPoint(vtk.vtkVector3d(position))
+        endPointsMarkupsNode.SetNthControlPointSelected(0, False)
+        preprocessedPolyData = extractCenterlineLogic.preprocess(surfacePolyData, 8000, 4.0, False)
+        centerlinePolyData = extractCenterlineLogic.extractCenterline(preprocessedPolyData,
+                                                                      endPointsMarkupsNode, 1.0)[0]
+        logic = CenterlineJunctionAnglesLogic()
+        logic.splitCenterlines(centerlinePolyData)
+        bifurcations = logic.computeBifurcationVectors()
+        self.assertEqual(len(bifurcations), 1)
+        outOfPlaneAngles = []
+        for branch in bifurcations[0]["branches"].values():
+            inPlaneAngle, outOfPlaneAngle = logic.branchPlaneAngles(
+                branch["outwardDirection"], bifurcations[0]["normal"], bifurcations[0]["upNormal"])
+            self.assertAlmostEqual(inPlaneAngle, branch["inPlaneAngleDegrees"], places=6)
+            self.assertAlmostEqual(outOfPlaneAngle, branch["outOfPlaneAngleDegrees"], places=6)
+            outOfPlaneAngles.append(abs(outOfPlaneAngle))
+        # The junction is not flat, so the out-of-plane angles are compared on more than zeros.
+        self.assertGreater(max(outOfPlaneAngles), 5.0)
 
     def test_VectorDrivesAngle(self):
         """Dragging a branch vector must move every angle measured from that branch."""
@@ -1860,8 +2215,9 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
             self.assertEqual(len(widget._observedVectorMarkupIds), len(vectorNodes) - 1)
             slicer.mrmlScene.Clear()
             self.assertFalse(widget._observedVectorMarkupIds)
-            self.assertFalse([observation for observation in widget.Observations
-                              if observation[2] == widget._vectorMarkupModifiedCallback])
+            callbacks = (widget._vectorMarkupModifiedCallback, widget._vectorInteractionStartedCallback,
+                         widget._vectorInteractionEndedCallback)
+            self.assertFalse([observation for observation in widget.Observations if observation[2] in callbacks])
         finally:
             widget.cleanup()
 
@@ -2213,8 +2569,11 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                           "Branch1GroupId", "Branch2GroupId", "BranchOrder", "Branch1Order", "Branch2Order",
                           "Branch1Role", "Branch2Role",
                           "AngleDegrees", "InPlaneAngleDegrees",
-                          "Branch1OutOfPlaneAngleDegrees", "Branch2OutOfPlaneAngleDegrees"])
+                          "Branch1OutOfPlaneAngleDegrees", "Branch2OutOfPlaneAngleDegrees", "Edited"])
         self.assertEqual(table.GetColumnByName("JunctionPosition").GetNumberOfComponents(), 3)
+        # Nothing has been corrected yet.
+        self.assertEqual([table.GetValueByName(rowIndex, "Edited").ToInt()
+                          for rowIndex in range(table.GetNumberOfRows())], [0, 0, 0])
         for rowIndex in range(table.GetNumberOfRows()):
             junctionAngle = junctionAngles[rowIndex]
             self.assertEqual(table.GetValueByName(rowIndex, "BifurcationGroupId").ToInt(),
@@ -2371,6 +2730,13 @@ maximumSnapDistanceInVectorLengths = 6.0
 sightTieTolerance = 0.5
 # A handle already this close to its branch, in mm, is not written back onto itself
 snapTolerance = 1e-4
+# A vector end this close to where the centerline put it, in mm, has not been moved
+movedVectorTolerance = 1e-4
+# Columns of the results table that are measured from the branch directions, and so are
+# rewritten when a bifurcation vector is moved, and the column that marks such a row
+directionDependentColumnNames = ("AngleDegrees", "InPlaneAngleDegrees",
+                                 "Branch1OutOfPlaneAngleDegrees", "Branch2OutOfPlaneAngleDegrees")
+editedColumnName = "Edited"
 # Points of a branch centerline stored on a vector, enough to snap to a long branch
 maximumStoredBranchPoints = 400
 # Style of the junction angle annotations. The markup control points are drawn this many times longer
