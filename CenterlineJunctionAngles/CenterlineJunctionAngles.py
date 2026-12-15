@@ -2374,13 +2374,15 @@ snapTolerance = 1e-4
 # Points of a branch centerline stored on a vector, enough to snap to a long branch
 maximumStoredBranchPoints = 400
 # Style of the junction angle annotations. The markup control points are drawn this many times longer
-# than the measured segments, and the text is larger than the default scale of 3.0.
+# than the measured segments. The text is smaller than the default scale of 3.0, which still piles
+# the labels of a whole pulmonary artery tree on top of each other; a label keeps its size on the
+# screen, so zooming in separates the labels of a crowded junction.
 bifurcationVectorColor = [1.0, 0.5, 0.0]
 bifurcationVectorLineThickness = 0.5
 bifurcationVectorGlyphScale = 1.2
 bifurcationVectorOpacity = 0.8
 junctionAngleRayScale = 2.0
 junctionAngleRayScaleStep = 0.4
-junctionAngleTextScale = 5.0
+junctionAngleTextScale = 2.0
 # How much of an annotation is seen where the vessel surface hides it
 occludedOpacity = 0.6
