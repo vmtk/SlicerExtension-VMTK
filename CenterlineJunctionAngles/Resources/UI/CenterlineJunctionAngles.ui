@@ -138,14 +138,20 @@
         </item>
         <item row="5" column="0"><widget class="QLabel" name="vectorColorButtonLabel"><property name="text"><string>Vector color:</string></property></widget></item>
         <item row="5" column="1"><widget class="ctkColorPickerButton" name="vectorColorButton"><property name="color"><color><red>255</red><green>128</green><blue>0</blue></color></property></widget></item>
-        <item row="6" column="0"><widget class="QLabel" name="pairTypesLabel"><property name="text"><string>Angle pairs:</string></property></widget></item>
-        <item row="6" column="1"><widget class="QCheckBox" name="showParentChild"><property name="text"><string>Parent-child angles</string></property><property name="checked"><bool>true</bool></property></widget></item>
-        <item row="7" column="1"><widget class="QCheckBox" name="showChildChild"><property name="text"><string>Child-child angles</string></property><property name="checked"><bool>true</bool></property></widget></item>
-        <item row="8" column="0"><widget class="QLabel" name="branchOrdersLabel"><property name="text"><string>Branch orders:</string></property></widget></item>
-        <item row="8" column="1"><widget class="QWidget" name="branchOrdersWidget"><layout class="QVBoxLayout" name="branchOrdersLayout"/></widget></item>
-        <item row="9" column="0"><widget class="QLabel" name="interactionLabel"><property name="text"><string>Interaction:</string></property></widget></item>
-        <item row="9" column="1"><widget class="QCheckBox" name="snapToCenterline"><property name="text"><string>Snap dragged vector endpoints to the centerline</string></property><property name="toolTip"><string>Keep a dragged bifurcation vector endpoint on the centerline the angles were computed from. Only the endpoint being dragged is moved.</string></property><property name="checked"><bool>true</bool></property></widget></item>
-        <item row="10" column="1"><widget class="QPushButton" name="resetSelectedVectorButton"><property name="text"><string>Reset selected vector</string></property><property name="toolTip"><string>Restore the selected bifurcation vector to the endpoints generated from the centerline, and the angles measured from it with them.</string></property></widget></item>
+        <item row="6" column="0"><widget class="QLabel" name="angleTextScaleLabel"><property name="text"><string>Angle text size:</string></property><property name="buddy"><cstring>angleTextScaleSlider</cstring></property></widget></item>
+        <item row="6" column="1"><widget class="ctkSliderWidget" name="angleTextScaleSlider"><property name="toolTip"><string>Size of the angle values, as Slicer's markups text scale. A label keeps its size on the screen as the view is zoomed.</string></property><property name="decimals"><number>1</number></property><property name="singleStep"><double>0.100000000000000</double></property><property name="pageStep"><double>0.500000000000000</double></property><property name="minimum"><double>0.500000000000000</double></property><property name="maximum"><double>6.000000000000000</double></property><property name="value"><double>2.000000000000000</double></property></widget></item>
+        <item row="7" column="0"><widget class="QLabel" name="angleLineThicknessLabel"><property name="text"><string>Angle line thickness:</string></property><property name="buddy"><cstring>angleLineThicknessSlider</cstring></property></widget></item>
+        <item row="7" column="1"><widget class="ctkSliderWidget" name="angleLineThicknessSlider"><property name="toolTip"><string>Thickness of the arcs and rays of the angles, in percent of the size of their points, as Slicer's markups line thickness.</string></property><property name="decimals"><number>0</number></property><property name="singleStep"><double>5.000000000000000</double></property><property name="pageStep"><double>20.000000000000000</double></property><property name="minimum"><double>10.000000000000000</double></property><property name="maximum"><double>300.000000000000000</double></property><property name="value"><double>80.000000000000000</double></property><property name="suffix"><string>%</string></property></widget></item>
+        <item row="8" column="0"><widget class="QLabel" name="vectorLineThicknessLabel"><property name="text"><string>Vector line thickness:</string></property><property name="buddy"><cstring>vectorLineThicknessSlider</cstring></property></widget></item>
+        <item row="8" column="1"><widget class="ctkSliderWidget" name="vectorLineThicknessSlider"><property name="toolTip"><string>Thickness of the bifurcation vectors, in percent of the size of their handles, as Slicer's markups line thickness. The handles keep their size, so they can still be grabbed at the thinnest setting, and at the thickest a vector is as thick as its handles.</string></property><property name="decimals"><number>0</number></property><property name="singleStep"><double>5.000000000000000</double></property><property name="pageStep"><double>10.000000000000000</double></property><property name="minimum"><double>10.000000000000000</double></property><property name="maximum"><double>100.000000000000000</double></property><property name="value"><double>50.000000000000000</double></property><property name="suffix"><string>%</string></property></widget></item>
+        <item row="9" column="0"><widget class="QLabel" name="pairTypesLabel"><property name="text"><string>Angle pairs:</string></property></widget></item>
+        <item row="9" column="1"><widget class="QCheckBox" name="showParentChild"><property name="text"><string>Parent-child angles</string></property><property name="checked"><bool>true</bool></property></widget></item>
+        <item row="10" column="1"><widget class="QCheckBox" name="showChildChild"><property name="text"><string>Child-child angles</string></property><property name="checked"><bool>true</bool></property></widget></item>
+        <item row="11" column="0"><widget class="QLabel" name="branchOrdersLabel"><property name="text"><string>Branch orders:</string></property></widget></item>
+        <item row="11" column="1"><widget class="QWidget" name="branchOrdersWidget"><layout class="QVBoxLayout" name="branchOrdersLayout"/></widget></item>
+        <item row="12" column="0"><widget class="QLabel" name="interactionLabel"><property name="text"><string>Interaction:</string></property></widget></item>
+        <item row="12" column="1"><widget class="QCheckBox" name="snapToCenterline"><property name="text"><string>Snap dragged vector endpoints to the centerline</string></property><property name="toolTip"><string>Keep a dragged bifurcation vector endpoint on the centerline the angles were computed from. Only the endpoint being dragged is moved.</string></property><property name="checked"><bool>true</bool></property></widget></item>
+        <item row="13" column="1"><widget class="QPushButton" name="resetSelectedVectorButton"><property name="text"><string>Reset selected vector</string></property><property name="toolTip"><string>Restore the selected bifurcation vector to the endpoints generated from the centerline, and the angles measured from it with them.</string></property></widget></item>
        </layout>
       </widget>
      </item>
@@ -162,6 +168,7 @@
  <customwidgets>
   <customwidget><class>ctkCollapsibleButton</class><extends>QToolButton</extends><header>ctkCollapsibleButton.h</header><container>1</container></customwidget>
   <customwidget><class>ctkColorPickerButton</class><extends>QPushButton</extends><header>ctkColorPickerButton.h</header></customwidget>
+  <customwidget><class>ctkSliderWidget</class><extends>QWidget</extends><header>ctkSliderWidget.h</header></customwidget>
   <customwidget><class>qMRMLNodeComboBox</class><extends>QWidget</extends><header>qMRMLNodeComboBox.h</header></customwidget>
   <customwidget><class>qMRMLWidget</class><extends>QWidget</extends><header>qMRMLWidget.h</header><container>1</container></customwidget>
  </customwidgets>
@@ -174,6 +181,9 @@
   <tabstop>clearAngleListButton</tabstop>
   <tabstop>showOnlyAngleListButton</tabstop>
   <tabstop>showAllAnglesButton</tabstop>
+  <tabstop>angleTextScaleSlider</tabstop>
+  <tabstop>angleLineThicknessSlider</tabstop>
+  <tabstop>vectorLineThicknessSlider</tabstop>
   <tabstop>snapToCenterline</tabstop>
   <tabstop>resetSelectedVectorButton</tabstop>
  </tabstops>

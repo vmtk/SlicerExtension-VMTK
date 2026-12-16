@@ -76,6 +76,8 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         for name in savedCheckBoxNames:
             getattr(self.ui, name).connect("toggled(bool)", self.onDisplayControlsChanged)
         self.ui.vectorColorButton.connect("colorChanged(QColor)", self.onDisplayControlsChanged)
+        for sliderName, parameterName, defaultValue, sliderFactor in sizeSliders:
+            getattr(self.ui, sliderName).connect("valueChanged(double)", self.onDisplayControlsChanged)
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndBatchProcessEvent, self.onSceneBatchProcessEnded)
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.NodeRemovedEvent, self.onNodeRemoved)
         self.initializeParameterNode()
@@ -135,6 +137,12 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         blocked = self.ui.vectorColorButton.blockSignals(True)
         self.ui.vectorColorButton.color = qt.QColor.fromRgbF(*color)
         self.ui.vectorColorButton.blockSignals(blocked)
+        for sliderName, parameterName, defaultValue, sliderFactor in sizeSliders:
+            value = self._parameterNode.GetParameter(parameterName) if self._parameterNode else ""
+            slider = getattr(self.ui, sliderName)
+            blocked = slider.blockSignals(True)
+            slider.value = (float(value) if value else defaultValue) * sliderFactor
+            slider.blockSignals(blocked)
         self.ui.applyButton.enabled = self.ui.inputSelector.currentNode() is not None
         self.refreshAngleListControls()
 
@@ -738,12 +746,24 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                 color = self.ui.vectorColorButton.color
                 self._parameterNode.SetParameter("vectorColorButton", " ".join(str(value) for value in
                                                  (color.redF(), color.greenF(), color.blueF())))
+                for sliderName, parameterName, defaultValue, sliderFactor in sizeSliders:
+                    self._parameterNode.SetParameter(parameterName, str(self.displaySize(parameterName)))
                 self._parameterNode.SetParameter("HiddenBranchOrders", " ".join(
                     str(order) for order, checkbox in self._branchOrderCheckboxes.items() if not checkbox.checked))
         self.applyDisplayControls()
 
+    def displaySize(self, parameterName):
+        """A size from the display options, as the value of the display node property it sets."""
+        for sliderName, name, defaultValue, sliderFactor in sizeSliders:
+            if name == parameterName:
+                return getattr(self.ui, sliderName).value / sliderFactor
+        raise KeyError(parameterName)
+
     def applyDisplayControls(self):
         showOnlyAngleList = self.showOnlyAngleList()
+        angleTextScale = self.displaySize("AngleTextScale")
+        angleLineThickness = self.displaySize("AngleLineThickness")
+        vectorLineThickness = self.displaySize("VectorLineThickness")
         # The views are drawn once, after every annotation has been changed: a view asked to draw
         # again and again from one long call draws at its frame rate regardless, and drawing a
         # large tree takes far longer than changing it.
@@ -760,6 +780,8 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                     visible = (self.ui.showAnnotations.checked and (checkbox is None or checkbox.checked)
                                and pairVisible and thresholdVisible and listVisible)
                     display.SetVisibility(visible)
+                    display.SetTextScale(angleTextScale)
+                    display.SetLineThickness(angleLineThickness)
                     continue
                 display.SetVisibility(
                     getattr(self.ui, control).checked and (checkbox is None or checkbox.checked) and pairVisible)
@@ -770,6 +792,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                 display.SetColor(color)
                 if node.IsA("vtkMRMLMarkupsNode"):
                     display.SetSelectedColor(color)
+                display.SetLineThickness(vectorLineThickness)
             self.applyAngleLocks()
         self.refreshAngleListControls()
 
@@ -1141,7 +1164,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             displayNode.SetColor(color)
             displayNode.SetSelectedColor(color)
             displayNode.SetGlyphScale(0.7)
-            displayNode.SetLineThickness(0.8)
+            displayNode.SetLineThickness(junctionAngleLineThickness)
             displayNode.SetPointLabelsVisibility(False)
             displayNode.SetPropertiesLabelVisibility(True)
             if self.labelFormatAvailable:
@@ -1890,7 +1913,7 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                      self.test_SnapAlongSight, self.test_BranchPolylines,
                      self.test_VectorControlPointsSurviveDeletion,
                      self.test_VectorMarkupObservationLifetime,
-                     self.test_DisplayControls, self.test_DisplayControlsDrawOnce,
+                     self.test_DisplayControls, self.test_DisplayControlsDrawOnce, self.test_DisplaySizes,
                      self.test_AngleColorRange]:
             self.setUp()
             test()
@@ -2019,6 +2042,70 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
             # Paused once for each change of the controls, not once for each annotation.
             self.assertTrue(applied)
             self.assertEqual(len(pauses), len(applied))
+        finally:
+            widget.cleanup()
+
+    def test_DisplaySizes(self):
+        """The size sliders set the angle text, the angle lines and the vectors as they move, and are saved."""
+        widget = CenterlineJunctionAnglesWidget()
+        try:
+            bifurcations = self.createBifurcationVectors()
+            widget.logic._bifurcationVectors = bifurcations
+            folder = widget._createSubjectHierarchyFolderNode("Display sizes test")
+            widget._createJunctionAngleGroupComponents(widget.logic.processJunctionAngles(), bifurcations, folder)
+            widget.refreshBranchOrderControls()
+            widget.applyDisplayControls()
+
+            def displayNodes(attribute):
+                return [node.GetDisplayNode() for node, control in widget.annotationDisplayNodes()
+                        if node.GetAttribute(attribute) == "1"]
+
+            def assertSizes(angleDisplays, vectorDisplays, textScale, angleLineThickness, vectorLineThickness):
+                self.assertTrue(angleDisplays)
+                self.assertTrue(vectorDisplays)
+                for display in angleDisplays:
+                    self.assertAlmostEqual(display.GetTextScale(), textScale)
+                    self.assertAlmostEqual(display.GetLineThickness(), angleLineThickness)
+                for display in vectorDisplays:
+                    self.assertAlmostEqual(display.GetLineThickness(), vectorLineThickness)
+
+            angleDisplays = displayNodes("CenterlineJunctionAngleMarkup")
+            vectorDisplays = displayNodes("CenterlineJunctionAngleVectors")
+            # The defaults are the sizes the annotations have always had.
+            self.assertEqual((widget.ui.angleTextScaleSlider.value, widget.ui.angleLineThicknessSlider.value,
+                              widget.ui.vectorLineThicknessSlider.value), (2.0, 80.0, 50.0))
+            assertSizes(angleDisplays, vectorDisplays, 2.0, 0.8, 0.5)
+            vectorGlyphScales = [display.GetGlyphScale() for display in vectorDisplays]
+
+            # Each slider sets its own property as it moves, and is kept in the parameter node.
+            widget.ui.angleTextScaleSlider.value = 3.5
+            assertSizes(angleDisplays, vectorDisplays, 3.5, 0.8, 0.5)
+            widget.ui.angleLineThicknessSlider.value = 150.0
+            assertSizes(angleDisplays, vectorDisplays, 3.5, 1.5, 0.5)
+            widget.ui.vectorLineThicknessSlider.value = 20.0
+            assertSizes(angleDisplays, vectorDisplays, 3.5, 1.5, 0.2)
+            self.assertEqual([float(widget._parameterNode.GetParameter(name)) for name in
+                              ("AngleTextScale", "AngleLineThickness", "VectorLineThickness")], [3.5, 1.5, 0.2])
+            # The handles keep their size, so a thin vector can still be grabbed.
+            self.assertEqual([display.GetGlyphScale() for display in vectorDisplays], vectorGlyphScales)
+
+            # The panel shows the sizes of a scene as it was saved.
+            widget._parameterNode.SetParameter("AngleTextScale", "4.5")
+            widget._parameterNode.SetParameter("VectorLineThickness", "0.3")
+            self.assertAlmostEqual(widget.ui.angleTextScaleSlider.value, 4.5)
+            self.assertAlmostEqual(widget.ui.vectorLineThicknessSlider.value, 30.0)
+
+            # Angles computed next are drawn at the sizes set, as Compute makes them.
+            outputSetId = "Display sizes test output"
+            widget.releaseVectorObservations()
+            widget._parameterNode.SetParameter("ActiveOutputSetId", outputSetId)
+            widget._createJunctionAngleGroupComponents(widget.logic.processJunctionAngles(), bifurcations,
+                                                       widget._createSubjectHierarchyFolderNode("Next output"), outputSetId)
+            widget.refreshBranchOrderControls()
+            widget.applyDisplayControls()
+            newAngleDisplays = displayNodes("CenterlineJunctionAngleMarkup")
+            self.assertFalse(set(newAngleDisplays) & set(angleDisplays))
+            assertSizes(newAngleDisplays, displayNodes("CenterlineJunctionAngleVectors"), 4.5, 1.5, 0.3)
         finally:
             widget.cleanup()
 
@@ -3287,5 +3374,14 @@ bifurcationVectorOpacity = 0.8
 junctionAngleRayScale = 2.0
 junctionAngleRayScaleStep = 0.4
 junctionAngleTextScale = 2.0
+junctionAngleLineThickness = 0.8
+# The size sliders of the display options: the parameter each is saved as, its default, which is
+# the value of the display node property it sets, and the factor from that value to what the slider
+# shows. Line thickness is shown in percent of the point size, as the Markups module shows it.
+sizeSliders = (
+    ("angleTextScaleSlider", "AngleTextScale", junctionAngleTextScale, 1.0),
+    ("angleLineThicknessSlider", "AngleLineThickness", junctionAngleLineThickness, 100.0),
+    ("vectorLineThicknessSlider", "VectorLineThickness", bifurcationVectorLineThickness, 100.0),
+)
 # How much of an annotation is seen where the vessel surface hides it
 occludedOpacity = 0.6
