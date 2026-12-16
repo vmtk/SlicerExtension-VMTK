@@ -41,6 +41,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self._vectorInteractionEndedCallback = self.onVectorInteractionEnded
         self._observedVectorMarkupIds = set()
         self._interactingVectorMarkupIds = set()
+        self._lastTouchedVectorMarkupId = None
         self._annotationIndex = None
         self._annotationIndexKey = None
         self._angleLookupTable = None
@@ -195,6 +196,8 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                             self._vectorInteractionEndedCallback)
         self._observedVectorMarkupIds.discard(removedNode.GetID())
         self._interactingVectorMarkupIds.discard(removedNode.GetID())
+        if self._lastTouchedVectorMarkupId == removedNode.GetID():
+            self._lastTouchedVectorMarkupId = None
 
     def releaseVectorObservations(self):
         """Stop following vectors that are no longer the ones the panel drives."""
@@ -203,6 +206,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             self.removeObservers(callback)
         self._observedVectorMarkupIds.clear()
         self._interactingVectorMarkupIds.clear()
+        self._lastTouchedVectorMarkupId = None
         self._annotationIndex = None
         self._branchPolyline = None
         self._branchPolylineKey = None
@@ -436,6 +440,8 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         """
         if self._updatingAnnotation or vectorNode.GetNumberOfDefinedControlPoints(True) != 2:
             return
+        # Reset acts on the vector moved or selected last, so it needs no selecting after a drag.
+        self._lastTouchedVectorMarkupId = vectorNode.GetID()
         self._updatingAnnotation = True
         try:
             if hasattr(self, "ui") and self.ui.snapToCenterline.checked:
@@ -564,19 +570,33 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         finally:
             tableNode.EndModify(wasModifying)
 
-    def onResetSelectedVector(self):
-        """Put an edited branch vector back where the centerline put it, angles included."""
-        selectedNode = None
+    def vectorToReset(self):
+        """The bifurcation vector that Reset selected vector acts on.
+
+        That is the vector moved or selected last, so that a vector can be put back right
+        after it has been dragged: a click on a handle does not select it, and selecting it
+        takes its context menu. Where no vector has been touched since the angles were
+        computed or the scene was opened, it is a vector one of whose handles is selected
+        or under the pointer.
+        """
+        lastTouchedNode = (slicer.mrmlScene.GetNodeByID(self._lastTouchedVectorMarkupId)
+                           if self._lastTouchedVectorMarkupId else None)
+        if lastTouchedNode is not None and lastTouchedNode.GetID() in self._observedVectorMarkupIds:
+            return lastTouchedNode
         for node, control in self.annotationDisplayNodes():
             if node.GetAttribute("CenterlineJunctionAngleVectors") != "1":
                 continue
             displayNode = node.GetDisplayNode()
             if (displayNode.GetActiveComponentType() != slicer.vtkMRMLMarkupsDisplayNode.ComponentNone
                     or any(node.GetNthControlPointSelected(index) for index in range(node.GetNumberOfControlPoints()))):
-                selectedNode = node
-                break
+                return node
+        return None
+
+    def onResetSelectedVector(self):
+        """Put an edited branch vector back where the centerline put it, angles included."""
+        selectedNode = self.vectorToReset()
         if selectedNode is None:
-            slicer.util.infoDisplay(_("Select a bifurcation vector or one of its handles, then click Reset selected vector."))
+            slicer.util.infoDisplay(_("Drag a bifurcation vector or select one of its handles, then click Reset selected vector."))
             return
         self._updatingAnnotation = True
         try:
@@ -586,6 +606,8 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         # The vector is put back by the button, not held, so its table rows are rewritten now.
         self._interactingVectorMarkupIds.discard(selectedNode.GetID())
         self.onVectorMarkupModified(selectedNode)
+        # A vector that has been put back is not the one to reset next.
+        self._lastTouchedVectorMarkupId = None
         minimumAngle = self.ui.minimumAngleSpinBox.value
         angleNodesByBranch, vectorNodeByBranch = self.annotationIndex()
         branchKey = (selectedNode.GetAttribute("BifurcationGroupId"), selectedNode.GetAttribute("BranchGroupId"))
@@ -1624,7 +1646,7 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                      self.test_MarkupAngleAnnotations, self.test_AngleMarkupLabel,
                      self.test_VectorDrivesAngle, self.test_VectorEditUpdatesTable,
                      self.test_VectorEditUpdatesOlderTable, self.test_PlaneAnglesOfATiltedJunction,
-                     self.test_ResetSelectedVector, self.test_SnapToCenterline,
+                     self.test_ResetSelectedVector, self.test_ResetLastMovedVector, self.test_SnapToCenterline,
                      self.test_SnapAlongSight, self.test_BranchPolylines,
                      self.test_VectorControlPointsSurviveDeletion,
                      self.test_VectorMarkupObservationLifetime,
@@ -2064,6 +2086,47 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                         self.assertAlmostEqual(actual, expected)
                 self.assertAlmostEqual(angleNode.GetAngleDegrees(),
                                        float(angleNode.GetAttribute("GeneratedAngleDegrees")), delta=0.01)
+            finally:
+                slicer.util.infoDisplay = infoDisplay
+        finally:
+            widget.cleanup()
+
+    def test_ResetLastMovedVector(self):
+        """Reset puts back the vector moved or selected last, so a dragged vector needs no selecting."""
+        widget = self.bifurcationAnnotationWidget()
+        try:
+            requests = []
+            infoDisplay = slicer.util.infoDisplay
+            slicer.util.infoDisplay = lambda text, *args, **keywordArguments: requests.append(text)
+            try:
+                vectorNodes = self.vectorNodesByBranchGroupId(widget)
+
+                def moved(branch):
+                    return widget.vectorMoved(vectorNodes[branch])
+
+                # A drag as a person makes one, held, moved and let go, then another vector moved.
+                vectorNodes["2"].InvokeEvent(slicer.vtkMRMLMarkupsNode.PointStartInteractionEvent)
+                vectorNodes["2"].SetNthControlPointPosition(1, 4.0, 0.0, 0.0)
+                vectorNodes["2"].InvokeEvent(slicer.vtkMRMLMarkupsNode.PointEndInteractionEvent)
+                vectorNodes["3"].SetNthControlPointPosition(1, 0.0, 4.0, 0.0)
+                self.assertFalse([node for node in vectorNodes.values()
+                                  if any(node.GetNthControlPointSelected(index) for index in range(2))])
+                widget.onResetSelectedVector()
+                self.assertEqual(requests, [])
+                self.assertFalse(moved("3"))
+                self.assertTrue(moved("2"))
+
+                # A vector that has been put back is not chosen again, and no other is chosen instead.
+                widget.onResetSelectedVector()
+                self.assertEqual(len(requests), 1)
+                self.assertTrue(moved("2"))
+
+                # Selecting a handle makes its vector the one to reset, even after another was moved.
+                vectorNodes["3"].SetNthControlPointPosition(1, 0.0, 4.0, 0.0)
+                vectorNodes["2"].SetNthControlPointSelected(1, True)
+                widget.onResetSelectedVector()
+                self.assertFalse(moved("2"))
+                self.assertTrue(moved("3"))
             finally:
                 slicer.util.infoDisplay = infoDisplay
         finally:
