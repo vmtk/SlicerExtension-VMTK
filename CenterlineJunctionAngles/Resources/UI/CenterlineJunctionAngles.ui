@@ -68,32 +68,84 @@
          </widget>
         </item>
         <item row="1" column="0">
+         <widget class="QLabel" name="angleListLabel">
+          <property name="text"><string>Angle list:</string></property>
+         </widget>
+        </item>
+        <item row="1" column="1">
+         <widget class="QWidget" name="angleListWidget">
+          <layout class="QHBoxLayout" name="angleListLayout">
+           <property name="spacing"><number>4</number></property>
+           <property name="leftMargin"><number>0</number></property>
+           <property name="topMargin"><number>0</number></property>
+           <property name="rightMargin"><number>0</number></property>
+           <property name="bottomMargin"><number>0</number></property>
+           <item>
+            <widget class="QLabel" name="angleListCountLabel">
+             <property name="text"><string>No angles</string></property>
+             <property name="toolTip"><string>Angles are added to the list from their right-click menu: on the label in a 3D view while Vectors is unticked, or in the Data module.</string></property>
+             <property name="sizePolicy"><sizepolicy hsizetype="Expanding" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy></property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QPushButton" name="clearAngleListButton">
+             <property name="text"><string>Clear list</string></property>
+             <property name="toolTip"><string>Take every angle out of the list and show all angles again.</string></property>
+            </widget>
+           </item>
+          </layout>
+         </widget>
+        </item>
+        <item row="2" column="1">
+         <widget class="QWidget" name="angleListShowWidget">
+          <layout class="QHBoxLayout" name="angleListShowLayout">
+           <property name="spacing"><number>4</number></property>
+           <property name="leftMargin"><number>0</number></property>
+           <property name="topMargin"><number>0</number></property>
+           <property name="rightMargin"><number>0</number></property>
+           <property name="bottomMargin"><number>0</number></property>
+           <item>
+            <widget class="QPushButton" name="showOnlyAngleListButton">
+             <property name="text"><string>Show only list</string></property>
+             <property name="toolTip"><string>Hide every angle that is not in the list. The other display options still apply, so a listed angle below the minimum angle stays hidden.</string></property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QPushButton" name="showAllAnglesButton">
+             <property name="text"><string>Show all</string></property>
+             <property name="toolTip"><string>Show the angles that are not in the list again. The other display options still apply.</string></property>
+            </widget>
+           </item>
+          </layout>
+         </widget>
+        </item>
+        <item row="3" column="0">
          <widget class="QLabel" name="elementsLabel">
           <property name="text"><string>Elements:</string></property>
          </widget>
         </item>
-        <item row="1" column="1">
+        <item row="3" column="1">
          <widget class="QCheckBox" name="showAnnotations">
           <property name="text"><string>Angle annotations</string></property>
           <property name="checked"><bool>true</bool></property>
          </widget>
         </item>
-        <item row="2" column="1">
+        <item row="4" column="1">
          <widget class="QCheckBox" name="showVectors">
           <property name="text"><string>Vectors</string></property>
           <property name="checked"><bool>true</bool></property>
          </widget>
         </item>
-        <item row="3" column="0"><widget class="QLabel" name="vectorColorButtonLabel"><property name="text"><string>Vector color:</string></property></widget></item>
-        <item row="3" column="1"><widget class="ctkColorPickerButton" name="vectorColorButton"><property name="color"><color><red>255</red><green>128</green><blue>0</blue></color></property></widget></item>
-        <item row="4" column="0"><widget class="QLabel" name="pairTypesLabel"><property name="text"><string>Angle pairs:</string></property></widget></item>
-        <item row="4" column="1"><widget class="QCheckBox" name="showParentChild"><property name="text"><string>Parent-child angles</string></property><property name="checked"><bool>true</bool></property></widget></item>
-        <item row="5" column="1"><widget class="QCheckBox" name="showChildChild"><property name="text"><string>Child-child angles</string></property><property name="checked"><bool>true</bool></property></widget></item>
-        <item row="6" column="0"><widget class="QLabel" name="branchOrdersLabel"><property name="text"><string>Branch orders:</string></property></widget></item>
-        <item row="6" column="1"><widget class="QWidget" name="branchOrdersWidget"><layout class="QVBoxLayout" name="branchOrdersLayout"/></widget></item>
-        <item row="7" column="0"><widget class="QLabel" name="interactionLabel"><property name="text"><string>Interaction:</string></property></widget></item>
-        <item row="7" column="1"><widget class="QCheckBox" name="snapToCenterline"><property name="text"><string>Snap dragged vector endpoints to the centerline</string></property><property name="toolTip"><string>Keep a dragged bifurcation vector endpoint on the centerline the angles were computed from. Only the endpoint being dragged is moved.</string></property><property name="checked"><bool>true</bool></property></widget></item>
-        <item row="8" column="1"><widget class="QPushButton" name="resetSelectedVectorButton"><property name="text"><string>Reset selected vector</string></property><property name="toolTip"><string>Restore the selected bifurcation vector to the endpoints generated from the centerline, and the angles measured from it with them.</string></property></widget></item>
+        <item row="5" column="0"><widget class="QLabel" name="vectorColorButtonLabel"><property name="text"><string>Vector color:</string></property></widget></item>
+        <item row="5" column="1"><widget class="ctkColorPickerButton" name="vectorColorButton"><property name="color"><color><red>255</red><green>128</green><blue>0</blue></color></property></widget></item>
+        <item row="6" column="0"><widget class="QLabel" name="pairTypesLabel"><property name="text"><string>Angle pairs:</string></property></widget></item>
+        <item row="6" column="1"><widget class="QCheckBox" name="showParentChild"><property name="text"><string>Parent-child angles</string></property><property name="checked"><bool>true</bool></property></widget></item>
+        <item row="7" column="1"><widget class="QCheckBox" name="showChildChild"><property name="text"><string>Child-child angles</string></property><property name="checked"><bool>true</bool></property></widget></item>
+        <item row="8" column="0"><widget class="QLabel" name="branchOrdersLabel"><property name="text"><string>Branch orders:</string></property></widget></item>
+        <item row="8" column="1"><widget class="QWidget" name="branchOrdersWidget"><layout class="QVBoxLayout" name="branchOrdersLayout"/></widget></item>
+        <item row="9" column="0"><widget class="QLabel" name="interactionLabel"><property name="text"><string>Interaction:</string></property></widget></item>
+        <item row="9" column="1"><widget class="QCheckBox" name="snapToCenterline"><property name="text"><string>Snap dragged vector endpoints to the centerline</string></property><property name="toolTip"><string>Keep a dragged bifurcation vector endpoint on the centerline the angles were computed from. Only the endpoint being dragged is moved.</string></property><property name="checked"><bool>true</bool></property></widget></item>
+        <item row="10" column="1"><widget class="QPushButton" name="resetSelectedVectorButton"><property name="text"><string>Reset selected vector</string></property><property name="toolTip"><string>Restore the selected bifurcation vector to the endpoints generated from the centerline, and the angles measured from it with them.</string></property></widget></item>
        </layout>
       </widget>
      </item>
@@ -119,6 +171,9 @@
   <tabstop>minimumAngleSpinBox</tabstop>
   <tabstop>filterButton</tabstop>
   <tabstop>showAllButton</tabstop>
+  <tabstop>clearAngleListButton</tabstop>
+  <tabstop>showOnlyAngleListButton</tabstop>
+  <tabstop>showAllAnglesButton</tabstop>
   <tabstop>snapToCenterline</tabstop>
   <tabstop>resetSelectedVectorButton</tabstop>
  </tabstops>

@@ -25,6 +25,8 @@ class CenterlineJunctionAngles(ScriptedLoadableModule):
             "Select a model from Extract Centerline and click Compute. "
             'See the <a href="https://github.com/vmtk/SlicerExtension-VMTK/blob/master/Docs/CenterlineJunctionAngles.md">documentation</a>.')
         self.parent.acknowledgementText = _("Uses VMTK bifurcation reference systems and bifurcation vectors.")
+        # The right-click menus of an angle offer to add it to the angle list or take it out.
+        slicer.app.connect("startupCompleted()", registerSubjectHierarchyPlugin)
 
 
 class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
@@ -66,6 +68,9 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self.ui.filterButton.connect("clicked(bool)", self.onFilterButton)
         self.ui.showAllButton.connect("clicked(bool)", self.onShowAllButton)
         self.ui.resetSelectedVectorButton.connect("clicked(bool)", self.onResetSelectedVector)
+        self.ui.showOnlyAngleListButton.connect("clicked(bool)", self.onShowOnlyAngleList)
+        self.ui.showAllAnglesButton.connect("clicked(bool)", self.onShowAllAngles)
+        self.ui.clearAngleListButton.connect("clicked(bool)", self.onClearAngleList)
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.StartCloseEvent, self.onSceneStartClose)
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.onSceneEndClose)
         for name in savedCheckBoxNames:
@@ -83,12 +88,14 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self.initializeParameterNode()
         self.refreshBranchOrderControls()
         self.applyAngleLocks()
+        self.refreshAngleListControls()
 
     def onSceneBatchProcessEnded(self, caller=None, event=None):
         """A scene that has been loaded or imported may hold angles locked for the other state
         of the Vectors check box, or locked as a whole by an earlier version."""
         self.refreshBranchOrderControls()
         self.applyAngleLocks()
+        self.refreshAngleListControls()
 
     def onSceneStartClose(self, caller, event):
         self.setParameterNode(None)
@@ -129,6 +136,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self.ui.vectorColorButton.color = qt.QColor.fromRgbF(*color)
         self.ui.vectorColorButton.blockSignals(blocked)
         self.ui.applyButton.enabled = self.ui.inputSelector.currentNode() is not None
+        self.refreshAngleListControls()
 
     def updateParameterNodeFromGUI(self, *args):
         if not self._parameterNode:
@@ -264,6 +272,8 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         otherwise stay alive for as long as this widget does.
         """
         self._annotationIndex = None
+        if removedNode is not None and removedNode.GetAttribute(angleListAttributeName) == "1":
+            self.refreshAngleListControls()
         if removedNode is not None and removedNode.GetID() in self._observedAngleMarkupIds:
             self.removeObserver(removedNode, slicer.vtkMRMLMarkupsNode.PointPositionUndefinedEvent,
                                 self._anglePointPositionUndefinedCallback)
@@ -733,14 +743,17 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self.applyDisplayControls()
 
     def applyDisplayControls(self):
+        showOnlyAngleList = self.showOnlyAngleList()
         for node, control in self.annotationDisplayNodes():
             order = node.GetAttribute("BranchOrder")
             checkbox = self._branchOrderCheckboxes.get(int(order)) if order is not None else None
             pairControl = {"parent-child": "showParentChild", "child-child": "showChildChild"}.get(node.GetAttribute("PairType"))
             pairVisible = pairControl is None or getattr(self.ui, pairControl).checked
             thresholdVisible = node.GetAttribute("ThresholdVisible") != "0"
+            listVisible = not showOnlyAngleList or node.GetAttribute(angleListAttributeName) == "1"
             if node.GetAttribute("CenterlineJunctionAngleMarkup") == "1":
-                visible = self.ui.showAnnotations.checked and (checkbox is None or checkbox.checked) and pairVisible and thresholdVisible
+                visible = (self.ui.showAnnotations.checked and (checkbox is None or checkbox.checked)
+                           and pairVisible and thresholdVisible and listVisible)
                 node.GetDisplayNode().SetVisibility(visible)
                 continue
             node.GetDisplayNode().SetVisibility(
@@ -754,6 +767,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             if node.IsA("vtkMRMLMarkupsNode"):
                 display.SetSelectedColor(color)
         self.applyAngleLocks()
+        self.refreshAngleListControls()
 
     def onApplyButton(self):
         with slicer.util.tryWithErrorDisplay(_("Failed to compute junction angles."), waitCursor=True):
@@ -834,6 +848,78 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         count = self.filterJunctionAngleAnnotations(0.0)
         slicer.util.showStatusMessage(
             _("{count} junction angle annotations restored.").format(count=count), 3000)
+
+    def listedAngleNodes(self):
+        """The angles of the active output that are in the angle list."""
+        return [node for node, _ in self.annotationDisplayNodes()
+                if node.GetAttribute("CenterlineJunctionAngleMarkup") == "1"
+                and node.GetAttribute(angleListAttributeName) == "1"]
+
+    def showOnlyAngleList(self):
+        return bool(self._parameterNode) and self._parameterNode.GetParameter("ShowOnlyAngleList") == "1"
+
+    def setShowOnlyAngleList(self, showOnly):
+        if self._parameterNode:
+            self._parameterNode.SetParameter("ShowOnlyAngleList", "1" if showOnly else "0")
+        self.applyDisplayControls()
+
+    def refreshAngleListControls(self):
+        count = len(self.listedAngleNodes())
+        if count == 0:
+            text = _("No angles")
+        elif count == 1:
+            text = _("1 angle")
+        else:
+            text = _("{count} angles").format(count=count)
+        showOnly = self.showOnlyAngleList()
+        if count and showOnly:
+            text += _(", only these shown")
+        self.ui.angleListCountLabel.text = text
+        self.ui.showOnlyAngleListButton.enabled = count > 0 and not showOnly
+        self.ui.showAllAnglesButton.enabled = showOnly
+        self.ui.clearAngleListButton.enabled = count > 0
+
+    def setAngleListed(self, angleNode, listed):
+        """Add an angle to the angle list or take it out, and say so in the status bar.
+
+        The list is an attribute of each angle, so it is saved with the scene.
+        """
+        if listed:
+            angleNode.SetAttribute(angleListAttributeName, "1")
+        else:
+            angleNode.RemoveAttribute(angleListAttributeName)
+        count = len(self.listedAngleNodes())
+        if count == 0 and self.showOnlyAngleList():
+            # Showing only an empty list would hide every angle.
+            self._parameterNode.SetParameter("ShowOnlyAngleList", "0")
+        self.applyDisplayControls()
+        message = (_("{name} added to the angle list ({count} in list).") if listed
+                   else _("{name} removed from the angle list ({count} in list)."))
+        slicer.util.showStatusMessage(message.format(name=angleNode.GetName(), count=count), 3000)
+        return count
+
+    def onShowOnlyAngleList(self):
+        count = len(self.listedAngleNodes())
+        if not count:
+            slicer.util.showStatusMessage(_("The angle list is empty: add angles from their right-click menu."), 3000)
+            return
+        self.setShowOnlyAngleList(True)
+        message = (_("Showing only the angle in the list.") if count == 1
+                   else _("Showing only the {count} angles in the list.").format(count=count))
+        slicer.util.showStatusMessage(message, 3000)
+
+    def onShowAllAngles(self):
+        self.setShowOnlyAngleList(False)
+        slicer.util.showStatusMessage(_("Showing the angles outside the list again."), 3000)
+
+    def onClearAngleList(self):
+        listedNodes = self.listedAngleNodes()
+        for angleNode in listedNodes:
+            angleNode.RemoveAttribute(angleListAttributeName)
+        self.setShowOnlyAngleList(False)
+        message = (_("1 angle taken out of the angle list.") if len(listedNodes) == 1
+                   else _("{count} angles taken out of the angle list.").format(count=len(listedNodes)))
+        slicer.util.showStatusMessage(message, 3000)
 
     def filterJunctionAngleAnnotations(self, minimumAngleDegrees):
         """Hide angle annotations below the threshold without changing colors or data."""
@@ -1084,6 +1170,73 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                     else _("Branch order {order}").format(order=branchOrder), folders["vectors"])
             self._createBifurcationVectorMarkup(bifurcation, branch, folders[orderKey], branchOrder,
                                                 outputSetId, branchPolylines.get(branch["groupId"]))
+
+
+def registerSubjectHierarchyPlugin():
+    """Offer to add an angle to the angle list, or take it out, from its right-click menus."""
+    pluginHandler = slicer.qSlicerSubjectHierarchyPluginHandler.instance()
+    if any(plugin.name == subjectHierarchyPluginName for plugin in pluginHandler.allPlugins()):
+        return
+    scriptedPlugin = slicer.qSlicerSubjectHierarchyScriptedPlugin(None)
+    scriptedPlugin.setPythonSource(CenterlineJunctionAnglesSubjectHierarchyPlugin.filePath)
+    # A plugin with view context menu actions is registered here, once Slicer has started,
+    # rather than from its own constructor (see the subject hierarchy script repository).
+    pluginHandler.registerPlugin(scriptedPlugin)
+
+
+class CenterlineJunctionAnglesSubjectHierarchyPlugin:
+    """Add a junction angle to the angle list, or take it out, from its right-click menus:
+    on the angle in a 3D view (its label, in Slicer 5.13, while the vectors are hidden) and
+    on its item in the Data module."""
+
+    # Lets qSlicerSubjectHierarchyScriptedPlugin find this class in the module file.
+    filePath = __file__
+
+    def __init__(self, scriptedPlugin):
+        self.scriptedPlugin = scriptedPlugin
+        scriptedPlugin.name = subjectHierarchyPluginName
+        # The panel that keeps the list; the module's own unless a test sets another.
+        self.widget = None
+        self._angleNodeIds = {}
+        self._actions = {}
+        for menu in ("item", "view"):
+            for listed, text, name in ((True, _("Add to angle list"), "AddToAngleListAction"),
+                                       (False, _("Remove from angle list"), "RemoveFromAngleListAction")):
+                action = qt.QAction(text, scriptedPlugin)
+                action.objectName = name
+                slicer.qSlicerSubjectHierarchyAbstractPlugin.setActionPosition(
+                    action, slicer.qSlicerSubjectHierarchyAbstractPlugin.SectionNode + 5)
+                action.connect("triggered()", lambda menu=menu, listed=listed: self.setListed(menu, listed))
+                self._actions[(menu, listed)] = action
+
+    def itemContextMenuActions(self):
+        return [self._actions[("item", True)], self._actions[("item", False)]]
+
+    def viewContextMenuActions(self):
+        return [self._actions[("view", True)], self._actions[("view", False)]]
+
+    def showContextMenuActionsForItem(self, itemID):
+        self.showActions("item", itemID)
+
+    def showViewContextMenuActionsForItem(self, itemID, eventData=None):
+        self.showActions("view", itemID)
+
+    def showActions(self, menu, itemID):
+        shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+        node = shNode.GetItemDataNode(itemID) if shNode and itemID else None
+        isAngle = node is not None and node.GetAttribute("CenterlineJunctionAngleMarkup") == "1"
+        listed = isAngle and node.GetAttribute(angleListAttributeName) == "1"
+        self._angleNodeIds[menu] = node.GetID() if isAngle else None
+        self._actions[(menu, True)].visible = isAngle and not listed
+        self._actions[(menu, False)].visible = listed
+
+    def setListed(self, menu, listed):
+        angleNodeId = self._angleNodeIds.get(menu)
+        angleNode = slicer.mrmlScene.GetNodeByID(angleNodeId) if angleNodeId else None
+        if angleNode is None:
+            return
+        widget = self.widget or slicer.modules.centerlinejunctionangles.widgetRepresentation().self()
+        widget.setAngleListed(angleNode, listed)
 
 
 class CenterlineJunctionAnglesLogic(ScriptedLoadableModuleLogic):
@@ -1729,7 +1882,7 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                      self.test_VectorDrivesAngle, self.test_VectorEditUpdatesTable,
                      self.test_VectorEditUpdatesOlderTable, self.test_PlaneAnglesOfATiltedJunction,
                      self.test_ResetSelectedVector, self.test_ResetLastMovedVector,
-                     self.test_AngleLocksFollowVectors, self.test_SnapToCenterline,
+                     self.test_AngleLocksFollowVectors, self.test_AngleList, self.test_SnapToCenterline,
                      self.test_SnapAlongSight, self.test_BranchPolylines,
                      self.test_VectorControlPointsSurviveDeletion,
                      self.test_VectorMarkupObservationLifetime,
@@ -2270,6 +2423,127 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
             self.assertEqual(positions(), computedPositions)
         finally:
             widget.ui.showVectors.checked = True
+            widget.cleanup()
+
+    def test_AngleList(self):
+        """Angles added to the angle list from their right-click menus can be shown on their own.
+
+        The list composes with the other display options, so a listed angle below the minimum
+        angle stays hidden, and it leaves the vectors alone.
+        """
+        widget = self.bifurcationAnnotationWidget()
+        messages = []
+        showStatusMessage = slicer.util.showStatusMessage
+        slicer.util.showStatusMessage = lambda message, duration=0: messages.append(message)
+        scriptedPlugin = slicer.qSlicerSubjectHierarchyScriptedPlugin(None)
+        try:
+            self.assertTrue(scriptedPlugin.setPythonSource(CenterlineJunctionAnglesSubjectHierarchyPlugin.filePath))
+            plugin = scriptedPlugin.self()
+            plugin.widget = widget
+            shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+            angleNodes = sorted(self.angleNodesByBranchGroupIdPair(widget).values(), key=lambda node: node.GetAngleDegrees())
+            self.assertEqual(len(angleNodes), 3)
+            smallest, middle, largest = angleNodes
+            vectorNodes = list(self.vectorNodesByBranchGroupId(widget).values())
+
+            def visibleAngles():
+                return {node.GetName() for node in angleNodes if node.GetDisplayNode().GetVisibility()}
+
+            def names(*nodes):
+                return {node.GetName() for node in nodes}
+
+            def menu(menuName, node):
+                """The actions the plugin shows in a menu of the node, by name."""
+                itemId = shNode.GetItemByDataNode(node)
+                if menuName == "view":
+                    plugin.showViewContextMenuActionsForItem(itemId, {})
+                    actions = plugin.viewContextMenuActions()
+                else:
+                    plugin.showContextMenuActionsForItem(itemId)
+                    actions = plugin.itemContextMenuActions()
+                return {action.objectName: action for action in actions if action.visible}
+
+            allAngles = names(*angleNodes)
+            self.assertEqual(visibleAngles(), allAngles)
+            self.assertEqual(widget.ui.angleListCountLabel.text, "No angles")
+            self.assertFalse(widget.ui.showOnlyAngleListButton.enabled)
+            self.assertFalse(widget.ui.showAllAnglesButton.enabled)
+            self.assertFalse(widget.ui.clearAngleListButton.enabled)
+            # A vector is not an angle, so its menus offer nothing.
+            self.assertEqual(menu("view", vectorNodes[0]), {})
+            self.assertEqual(menu("item", vectorNodes[0]), {})
+
+            # An angle is added from its menu in a view or from its item in the Data module.
+            self.assertEqual(set(menu("view", largest)), {"AddToAngleListAction"})
+            menu("view", largest)["AddToAngleListAction"].trigger()
+            self.assertEqual(largest.GetAttribute(angleListAttributeName), "1")
+            self.assertIn(largest.GetName(), messages[-1])
+            self.assertIn("(1 in list)", messages[-1])
+            self.assertEqual(widget.ui.angleListCountLabel.text, "1 angle")
+            self.assertEqual(set(menu("item", largest)), {"RemoveFromAngleListAction"})
+            menu("item", smallest)["AddToAngleListAction"].trigger()
+            self.assertEqual(widget.ui.angleListCountLabel.text, "2 angles")
+            # Listing an angle hides nothing by itself.
+            self.assertEqual(visibleAngles(), allAngles)
+
+            widget.ui.showOnlyAngleListButton.click()
+            self.assertEqual(widget._parameterNode.GetParameter("ShowOnlyAngleList"), "1")
+            self.assertEqual(visibleAngles(), names(smallest, largest))
+            self.assertTrue(all(node.GetDisplayNode().GetVisibility() for node in vectorNodes))
+            self.assertEqual(widget.ui.angleListCountLabel.text, "2 angles, only these shown")
+            self.assertFalse(widget.ui.showOnlyAngleListButton.enabled)
+            self.assertTrue(widget.ui.showAllAnglesButton.enabled)
+            # The minimum angle still applies to a listed angle.
+            widget.filterJunctionAngleAnnotations((smallest.GetAngleDegrees() + middle.GetAngleDegrees()) / 2.0)
+            self.assertEqual(visibleAngles(), names(largest))
+            widget.filterJunctionAngleAnnotations(0.0)
+            self.assertEqual(visibleAngles(), names(smallest, largest))
+            # An angle taken out of the list while only the list is shown is hidden at once.
+            menu("view", smallest)["RemoveFromAngleListAction"].trigger()
+            self.assertIsNone(smallest.GetAttribute(angleListAttributeName))
+            self.assertIn(smallest.GetName(), messages[-1])
+            self.assertIn("(1 in list)", messages[-1])
+            self.assertEqual(visibleAngles(), names(largest))
+            widget.ui.showAllAnglesButton.click()
+            self.assertEqual(widget._parameterNode.GetParameter("ShowOnlyAngleList"), "0")
+            self.assertEqual(visibleAngles(), allAngles)
+            # Taking the last angle out while only the list is shown shows every angle, not none.
+            widget.ui.showOnlyAngleListButton.click()
+            menu("item", largest)["RemoveFromAngleListAction"].trigger()
+            self.assertEqual(widget._parameterNode.GetParameter("ShowOnlyAngleList"), "0")
+            self.assertEqual(visibleAngles(), allAngles)
+
+            for node in (smallest, middle):
+                menu("view", node)["AddToAngleListAction"].trigger()
+            widget.ui.showOnlyAngleListButton.click()
+            self.assertEqual(visibleAngles(), names(smallest, middle))
+            # The panel follows the parameter node, which is saved with the scene.
+            widget._parameterNode.SetParameter("ShowOnlyAngleList", "0")
+            self.assertTrue(widget.ui.showOnlyAngleListButton.enabled)
+            widget._parameterNode.SetParameter("ShowOnlyAngleList", "1")
+            self.assertFalse(widget.ui.showOnlyAngleListButton.enabled)
+            widget.ui.clearAngleListButton.click()
+            self.assertEqual(widget.ui.angleListCountLabel.text, "No angles")
+            self.assertEqual(widget._parameterNode.GetParameter("ShowOnlyAngleList"), "0")
+            self.assertEqual(visibleAngles(), allAngles)
+            self.assertTrue(all(node.GetAttribute(angleListAttributeName) is None for node in angleNodes))
+
+            # A listed angle that is deleted leaves the count.
+            menu("view", largest)["AddToAngleListAction"].trigger()
+            self.assertEqual(widget.ui.angleListCountLabel.text, "1 angle")
+            slicer.mrmlScene.RemoveNode(largest)
+            self.assertEqual(widget.ui.angleListCountLabel.text, "No angles")
+
+            # Registering the plugin again leaves one plugin of its name.
+            registerSubjectHierarchyPlugin()
+            registerSubjectHierarchyPlugin()
+            pluginHandler = slicer.qSlicerSubjectHierarchyPluginHandler.instance()
+            self.assertEqual(sum(1 for registered in pluginHandler.allPlugins()
+                                 if registered.name == subjectHierarchyPluginName), 1)
+        finally:
+            slicer.util.showStatusMessage = showStatusMessage
+            if widget._parameterNode:
+                widget._parameterNode.SetParameter("ShowOnlyAngleList", "0")
             widget.cleanup()
 
     def test_SnapToCenterline(self):
@@ -2902,6 +3176,9 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
 
 
 # Check boxes whose state is saved in the parameter node, and so with the scene
+# Set to "1" on an angle in the angle list; an angle without it is not in the list.
+angleListAttributeName = "InAngleList"
+subjectHierarchyPluginName = "CenterlineJunctionAngles"
 savedCheckBoxNames = ("showAnnotations", "showVectors", "showParentChild", "showChildChild", "snapToCenterline")
 blankingArrayName = 'Blanking'
 radiusArrayName = 'Radius'  # maximum inscribed sphere radius
