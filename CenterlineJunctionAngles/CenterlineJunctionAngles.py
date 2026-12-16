@@ -30,6 +30,8 @@ class CenterlineJunctionAngles(ScriptedLoadableModule):
 class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     # Slicer 5.13 (Slicer/Slicer#9410) can leave the node name out of a markup label.
     labelFormatAvailable = hasattr(slicer.vtkMRMLMarkupsDisplayNode, "SetPropertiesLabelFormat")
+    # Slicer 5.13 can pick the label of a markup, so hovering it highlights the markup.
+    labelInteractionAvailable = hasattr(slicer.vtkMRMLMarkupsDisplayNode, "ComponentPropertiesLabel")
 
     def __init__(self, parent=None):
         VTKObservationMixin.__init__(self)
@@ -39,7 +41,9 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self._vectorMarkupModifiedCallback = self.onVectorMarkupModified
         self._vectorInteractionStartedCallback = self.onVectorInteractionStarted
         self._vectorInteractionEndedCallback = self.onVectorInteractionEnded
+        self._anglePointPositionUndefinedCallback = self.onAnglePointPositionUndefined
         self._observedVectorMarkupIds = set()
+        self._observedAngleMarkupIds = set()
         self._interactingVectorMarkupIds = set()
         self._lastTouchedVectorMarkupId = None
         self._annotationIndex = None
@@ -67,7 +71,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         for name in savedCheckBoxNames:
             getattr(self.ui, name).connect("toggled(bool)", self.onDisplayControlsChanged)
         self.ui.vectorColorButton.connect("colorChanged(QColor)", self.onDisplayControlsChanged)
-        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndBatchProcessEvent, self.refreshBranchOrderControls)
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndBatchProcessEvent, self.onSceneBatchProcessEnded)
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.NodeRemovedEvent, self.onNodeRemoved)
         self.initializeParameterNode()
         self.refreshBranchOrderControls()
@@ -78,6 +82,13 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
     def enter(self):
         self.initializeParameterNode()
         self.refreshBranchOrderControls()
+        self.applyAngleLocks()
+
+    def onSceneBatchProcessEnded(self, caller=None, event=None):
+        """A scene that has been loaded or imported may hold angles locked for the other state
+        of the Vectors check box, or locked as a whole by an earlier version."""
+        self.refreshBranchOrderControls()
+        self.applyAngleLocks()
 
     def onSceneStartClose(self, caller, event):
         self.setParameterNode(None)
@@ -138,6 +149,8 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                 if node.GetAttribute(attribute) == "1":
                     if attribute == "CenterlineJunctionAngleVectors":
                         self.observeVectorMarkup(node)
+                    else:
+                        self.observeAngleMarkup(node)
                     yield node, control
                     break
 
@@ -178,14 +191,84 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                          self._vectorInteractionEndedCallback)
         self._observedVectorMarkupIds.add(vectorNode.GetID())
 
+    def observeAngleMarkup(self, angleNode):
+        """An angle is a result, so a point of it that has been cleared is put back."""
+        if angleNode.GetID() in self._observedAngleMarkupIds or not angleNode.IsA("vtkMRMLMarkupsNode"):
+            return
+        self.addObserver(angleNode, slicer.vtkMRMLMarkupsNode.PointPositionUndefinedEvent,
+                         self._anglePointPositionUndefinedCallback)
+        self._observedAngleMarkupIds.add(angleNode.GetID())
+
+    def onAnglePointPositionUndefined(self, angleNode, event=None):
+        """Put back an angle point whose position has been cleared.
+
+        With the vectors hidden, each point of an angle is locked rather than the angle as a
+        whole, so that its label can be hovered. The points can then be right-clicked, and
+        the menu that opens offers to clear the position of a point even where it is locked.
+        A cleared point keeps its coordinates, so it is defined again where it was.
+        """
+        with slicer.util.NodeModify(angleNode):
+            for pointIndex in range(angleNode.GetNumberOfControlPoints()):
+                if angleNode.GetNthControlPointPositionStatus(pointIndex) != slicer.vtkMRMLMarkupsNode.PositionDefined:
+                    angleNode.SetNthControlPointPositionWorld(pointIndex,
+                                                              angleNode.GetNthControlPointPositionWorld(pointIndex))
+
+    @staticmethod
+    def lockAngleMarkup(angleNode, nodeLocked):
+        """Lock every point of an angle, and the angle as a whole node where asked to.
+
+        Nothing is changed where the locks are already so, which keeps a scene from being
+        marked as modified each time the module is entered.
+        """
+        pointCount = angleNode.GetNumberOfControlPoints()
+        if (bool(angleNode.GetLocked()) == nodeLocked and angleNode.GetFixedNumberOfControlPoints()
+                and all(angleNode.GetNthControlPointLocked(pointIndex) for pointIndex in range(pointCount))):
+            return
+        with slicer.util.NodeModify(angleNode):
+            angleNode.SetFixedNumberOfControlPoints(True)
+            for pointIndex in range(pointCount):
+                angleNode.SetNthControlPointLocked(pointIndex, True)
+            angleNode.SetLocked(nodeLocked)
+
+    def applyAngleLocks(self):
+        """Lock the angles so that whichever can be used is reachable: the vectors, or the angle labels.
+
+        An angle is a read-only result. With the vectors shown, each angle is locked as a
+        whole node, which keeps it out of picking: its points, rays and label would otherwise
+        be picked too, cover the vector handles that lie along the rays and at the junction,
+        and a drag that starts on them neither moves anything nor turns the view. With the
+        vectors hidden there are no handles to cover, so where Slicer can pick the label of a
+        markup, each point of an angle is locked instead: hovering its label then highlights
+        the angle, while nothing can move it. Slicer 5.12 cannot pick a label, so there the
+        angles stay locked as a whole. Every point is locked and their number is fixed in
+        both states, so a switch only unlocks or locks the node, and angles that an earlier
+        version locked as a whole are brought into line here.
+        """
+        angleNodes = [node for node, control in self.annotationDisplayNodes()
+                      if node.GetAttribute("CenterlineJunctionAngleMarkup") == "1"]
+        if not angleNodes:
+            return
+        # The parameter node is read rather than the check box, which may not yet show a scene
+        # that has just been loaded while the module was not entered.
+        parameterNode = self._parameterNode or self.logic.getParameterNode()
+        vectorsShown = parameterNode.GetParameter("showVectors") != "0"
+        nodeLocked = vectorsShown or not self.labelInteractionAvailable
+        for angleNode in angleNodes:
+            self.lockAngleMarkup(angleNode, nodeLocked)
+
     @vtk.calldata_type(vtk.VTK_OBJECT)
     def onNodeRemoved(self, caller, event, removedNode):
-        """Release the observation of a vector markup that has left the scene.
+        """Release the observation of an annotation that has left the scene.
 
         The observation holds a reference to the node, so a removed annotation would
         otherwise stay alive for as long as this widget does.
         """
         self._annotationIndex = None
+        if removedNode is not None and removedNode.GetID() in self._observedAngleMarkupIds:
+            self.removeObserver(removedNode, slicer.vtkMRMLMarkupsNode.PointPositionUndefinedEvent,
+                                self._anglePointPositionUndefinedCallback)
+            self._observedAngleMarkupIds.discard(removedNode.GetID())
+            return
         if removedNode is None or removedNode.GetID() not in self._observedVectorMarkupIds:
             return
         self.removeObserver(removedNode, slicer.vtkMRMLMarkupsNode.PointModifiedEvent,
@@ -200,11 +283,12 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             self._lastTouchedVectorMarkupId = None
 
     def releaseVectorObservations(self):
-        """Stop following vectors that are no longer the ones the panel drives."""
+        """Stop following annotations that are no longer the ones the panel drives."""
         for callback in (self._vectorMarkupModifiedCallback, self._vectorInteractionStartedCallback,
-                         self._vectorInteractionEndedCallback):
+                         self._vectorInteractionEndedCallback, self._anglePointPositionUndefinedCallback):
             self.removeObservers(callback)
         self._observedVectorMarkupIds.clear()
+        self._observedAngleMarkupIds.clear()
         self._interactingVectorMarkupIds.clear()
         self._lastTouchedVectorMarkupId = None
         self._annotationIndex = None
@@ -669,6 +753,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             display.SetColor(color)
             if node.IsA("vtkMRMLMarkupsNode"):
                 display.SetSelectedColor(color)
+        self.applyAngleLocks()
 
     def onApplyButton(self):
         with slicer.util.tryWithErrorDisplay(_("Failed to compute junction angles."), waitCursor=True):
@@ -925,14 +1010,11 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                 angleNode.SetNthControlPointSelected(pointIndex, False)
             for pointIndex in range(3):
                 angleNode.SetNthControlPointLabel(pointIndex, "")
-            # The vectors carry the editing, so an angle is a read-only result. Locking it
-            # keeps it out of picking, which leaves its vectors free to be grabbed and keeps
-            # a large tree responsive. Slicer 5.13 would let the label of an angle be clicked
-            # if each point were locked instead, but the points, rays and label are then
-            # picked too: they cover the vector handles that lie along the rays and at the
-            # junction, and a drag that starts on them neither moves anything nor turns the
-            # view. Over a whole tree in view, the labels alone cover most of the handles.
-            angleNode.SetLocked(True)
+            # The vectors carry the editing, so an angle is a read-only result: every point is
+            # locked, and the angle is locked as a whole while the vectors are shown, which
+            # keeps it from covering their handles (see applyAngleLocks, which also applies
+            # the state of the Vectors check box once the annotations are made).
+            self.lockAngleMarkup(angleNode, True)
             angleNode.SetAttribute("CenterlineJunctionAngles", "1")
             angleNode.SetAttribute("CenterlineJunctionAngleMarkup", "1")
             angleNode.SetAttribute("PairType", pairType)
@@ -1646,7 +1728,8 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                      self.test_MarkupAngleAnnotations, self.test_AngleMarkupLabel,
                      self.test_VectorDrivesAngle, self.test_VectorEditUpdatesTable,
                      self.test_VectorEditUpdatesOlderTable, self.test_PlaneAnglesOfATiltedJunction,
-                     self.test_ResetSelectedVector, self.test_ResetLastMovedVector, self.test_SnapToCenterline,
+                     self.test_ResetSelectedVector, self.test_ResetLastMovedVector,
+                     self.test_AngleLocksFollowVectors, self.test_SnapToCenterline,
                      self.test_SnapAlongSight, self.test_BranchPolylines,
                      self.test_VectorControlPointsSurviveDeletion,
                      self.test_VectorMarkupObservationLifetime,
@@ -2132,6 +2215,63 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
         finally:
             widget.cleanup()
 
+    def test_AngleLocksFollowVectors(self):
+        """Angles are locked as a whole while the vectors are shown, and point by point while they are hidden.
+
+        Point by point, the label of an angle can be hovered where Slicer can pick labels;
+        Slicer 5.12 cannot, so there the angles stay locked as a whole.
+        """
+        widget = self.bifurcationAnnotationWidget()
+        try:
+            angleNodes = list(self.angleNodesByBranchGroupIdPair(widget).values())
+
+            def positions():
+                return {node.GetID(): [tuple(node.GetNthControlPointPositionWorld(index)) for index in range(3)]
+                        for node in angleNodes}
+
+            def assertLocks(nodeLocked):
+                for node in angleNodes:
+                    self.assertEqual(bool(node.GetLocked()), nodeLocked, node.GetName())
+                    self.assertTrue(node.GetFixedNumberOfControlPoints(), node.GetName())
+                    self.assertTrue(all(node.GetNthControlPointLocked(index) for index in range(3)), node.GetName())
+
+            def lockAsAnEarlierVersionDid():
+                for node in angleNodes:
+                    node.SetFixedNumberOfControlPoints(False)
+                    for index in range(3):
+                        node.SetNthControlPointLocked(index, False)
+                    node.SetLocked(True)
+
+            computedPositions = positions()
+            hiddenVectorsNodeLocked = not widget.labelInteractionAvailable
+            assertLocks(True)
+            widget.ui.showVectors.checked = False
+            assertLocks(hiddenVectorsNodeLocked)
+            widget.ui.showVectors.checked = True
+            assertLocks(True)
+
+            # Angles locked as a whole by an earlier version are brought into line when the
+            # module is entered, and when a scene has been loaded.
+            widget.ui.showVectors.checked = False
+            lockAsAnEarlierVersionDid()
+            widget.enter()
+            assertLocks(hiddenVectorsNodeLocked)
+            lockAsAnEarlierVersionDid()
+            slicer.mrmlScene.StartState(slicer.mrmlScene.BatchProcessState)
+            slicer.mrmlScene.EndState(slicer.mrmlScene.BatchProcessState)
+            assertLocks(hiddenVectorsNodeLocked)
+            # Locking moves nothing.
+            self.assertEqual(positions(), computedPositions)
+
+            # A point whose position is cleared, as the context menu of a point can do although
+            # it is locked, is put back where it was.
+            angleNodes[0].UnsetNthControlPointPosition(0)
+            self.assertEqual(angleNodes[0].GetNthControlPointPositionStatus(0), slicer.vtkMRMLMarkupsNode.PositionDefined)
+            self.assertEqual(positions(), computedPositions)
+        finally:
+            widget.ui.showVectors.checked = True
+            widget.cleanup()
+
     def test_SnapToCenterline(self):
         """A dragged vector endpoint is held on its own branch, within the reach of the snap."""
         # Branch 2 runs along +A through the junction. Branch 3 is laid right next to the
@@ -2279,7 +2419,8 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
             slicer.mrmlScene.Clear()
             self.assertFalse(widget._observedVectorMarkupIds)
             callbacks = (widget._vectorMarkupModifiedCallback, widget._vectorInteractionStartedCallback,
-                         widget._vectorInteractionEndedCallback)
+                         widget._vectorInteractionEndedCallback, widget._anglePointPositionUndefinedCallback)
+            self.assertFalse(widget._observedAngleMarkupIds)
             self.assertFalse([observation for observation in widget.Observations if observation[2] in callbacks])
         finally:
             widget.cleanup()
