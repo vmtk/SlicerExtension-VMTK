@@ -744,29 +744,33 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
 
     def applyDisplayControls(self):
         showOnlyAngleList = self.showOnlyAngleList()
-        for node, control in self.annotationDisplayNodes():
-            order = node.GetAttribute("BranchOrder")
-            checkbox = self._branchOrderCheckboxes.get(int(order)) if order is not None else None
-            pairControl = {"parent-child": "showParentChild", "child-child": "showChildChild"}.get(node.GetAttribute("PairType"))
-            pairVisible = pairControl is None or getattr(self.ui, pairControl).checked
-            thresholdVisible = node.GetAttribute("ThresholdVisible") != "0"
-            listVisible = not showOnlyAngleList or node.GetAttribute(angleListAttributeName) == "1"
-            if node.GetAttribute("CenterlineJunctionAngleMarkup") == "1":
-                visible = (self.ui.showAnnotations.checked and (checkbox is None or checkbox.checked)
-                           and pairVisible and thresholdVisible and listVisible)
-                node.GetDisplayNode().SetVisibility(visible)
-                continue
-            node.GetDisplayNode().SetVisibility(
-                getattr(self.ui, control).checked and (checkbox is None or checkbox.checked) and pairVisible)
-            if control != "showVectors":
-                continue
-            qcolor = self.ui.vectorColorButton.color
-            color = (qcolor.redF(), qcolor.greenF(), qcolor.blueF())
-            display = node.GetDisplayNode()
-            display.SetColor(color)
-            if node.IsA("vtkMRMLMarkupsNode"):
-                display.SetSelectedColor(color)
-        self.applyAngleLocks()
+        # The views are drawn once, after every annotation has been changed: a view asked to draw
+        # again and again from one long call draws at its frame rate regardless, and drawing a
+        # large tree takes far longer than changing it.
+        with slicer.util.RenderBlocker():
+            for node, control in self.annotationDisplayNodes():
+                order = node.GetAttribute("BranchOrder")
+                checkbox = self._branchOrderCheckboxes.get(int(order)) if order is not None else None
+                pairControl = {"parent-child": "showParentChild", "child-child": "showChildChild"}.get(node.GetAttribute("PairType"))
+                pairVisible = pairControl is None or getattr(self.ui, pairControl).checked
+                thresholdVisible = node.GetAttribute("ThresholdVisible") != "0"
+                listVisible = not showOnlyAngleList or node.GetAttribute(angleListAttributeName) == "1"
+                display = node.GetDisplayNode()
+                if node.GetAttribute("CenterlineJunctionAngleMarkup") == "1":
+                    visible = (self.ui.showAnnotations.checked and (checkbox is None or checkbox.checked)
+                               and pairVisible and thresholdVisible and listVisible)
+                    display.SetVisibility(visible)
+                    continue
+                display.SetVisibility(
+                    getattr(self.ui, control).checked and (checkbox is None or checkbox.checked) and pairVisible)
+                if control != "showVectors":
+                    continue
+                qcolor = self.ui.vectorColorButton.color
+                color = (qcolor.redF(), qcolor.greenF(), qcolor.blueF())
+                display.SetColor(color)
+                if node.IsA("vtkMRMLMarkupsNode"):
+                    display.SetSelectedColor(color)
+            self.applyAngleLocks()
         self.refreshAngleListControls()
 
     def onApplyButton(self):
@@ -1886,7 +1890,8 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                      self.test_SnapAlongSight, self.test_BranchPolylines,
                      self.test_VectorControlPointsSurviveDeletion,
                      self.test_VectorMarkupObservationLifetime,
-                     self.test_DisplayControls, self.test_AngleColorRange]:
+                     self.test_DisplayControls, self.test_DisplayControlsDrawOnce,
+                     self.test_AngleColorRange]:
             self.setUp()
             test()
 
@@ -1963,6 +1968,57 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
             widget.refreshBranchOrderControls()
             self.assertFalse(widget._branchOrderCheckboxes[2].checked)
             self.assertEqual(widget._parameterNode.GetParameter("HiddenBranchOrders"), "2")
+        finally:
+            widget.cleanup()
+
+    def test_DisplayControlsDrawOnce(self):
+        """The display controls change every annotation with the views paused, so a large tree is drawn once."""
+        widget = self.bifurcationAnnotationWidget()
+        try:
+            widget.refreshBranchOrderControls()
+            widget.applyDisplayControls()
+            nodes = [node for node, control in widget.annotationDisplayNodes()]
+            self.assertTrue(nodes)
+            paused, pauses, changedWhilePaused, applied = [], [], [], []
+
+            class RecordingRenderBlocker:
+                def __enter__(blocker):
+                    paused.append(True)
+                    pauses.append(True)
+
+                def __exit__(blocker, *args):
+                    paused.pop()
+
+            # The annotations and their display nodes, as the locks change the one and the
+            # visibility and color the other.
+            observations = [(observed, observed.AddObserver(
+                vtk.vtkCommand.ModifiedEvent, lambda caller, event: changedWhilePaused.append(bool(paused))))
+                for node in nodes for observed in (node, node.GetDisplayNode())]
+            applyDisplayControls = widget.applyDisplayControls
+
+            def countedApplyDisplayControls():
+                applied.append(True)
+                applyDisplayControls()
+
+            widget.applyDisplayControls = countedApplyDisplayControls
+            renderBlocker = slicer.util.RenderBlocker
+            slicer.util.RenderBlocker = RecordingRenderBlocker
+            try:
+                for control in ("showVectors", "showAnnotations", "showParentChild"):
+                    getattr(widget.ui, control).checked = False
+                    getattr(widget.ui, control).checked = True
+                widget.ui.vectorColorButton.color = qt.QColor.fromRgbF(0.6, 0.4, 0.2)
+            finally:
+                slicer.util.RenderBlocker = renderBlocker
+                del widget.applyDisplayControls
+                for observed, tag in observations:
+                    observed.RemoveObserver(tag)
+            self.assertTrue(changedWhilePaused)
+            self.assertTrue(all(changedWhilePaused))
+            self.assertFalse(paused)
+            # Paused once for each change of the controls, not once for each annotation.
+            self.assertTrue(applied)
+            self.assertEqual(len(pauses), len(applied))
         finally:
             widget.cleanup()
 
