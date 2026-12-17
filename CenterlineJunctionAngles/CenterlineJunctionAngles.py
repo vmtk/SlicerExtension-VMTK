@@ -46,6 +46,8 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self._vectorInteractionEndedCallback = self.onVectorInteractionEnded
         self._anglePointPositionUndefinedCallback = self.onAnglePointPositionUndefined
         self._angleDisplayModifiedCallback = self.onAngleDisplayModified
+        self._centerlineDisplayModifiedCallback = self.refreshCenterlineControls
+        self._observedCenterlineNode = None
         self._observedVectorMarkupIds = set()
         self._observedAngleMarkupIds = set()
         self._interactingVectorMarkupIds = set()
@@ -65,6 +67,14 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self.ui = slicer.util.childWidgetVariables(uiWidget)
         uiWidget.setMRMLScene(slicer.mrmlScene)
         self.ui.inputSelector.connect("currentNodeChanged(vtkMRMLNode*)", self.updateParameterNodeFromGUI)
+        self.ui.inputSelector.connect("currentNodeChanged(vtkMRMLNode*)", self.observeCenterline)
+        # The eye icons of the Data module.
+        visibilityIcon = qt.QIcon()
+        visibilityIcon.addFile(":/Icons/VisibleOff.png", qt.QSize(), qt.QIcon.Normal, qt.QIcon.Off)
+        visibilityIcon.addFile(":/Icons/VisibleOn.png", qt.QSize(), qt.QIcon.Normal, qt.QIcon.On)
+        self.ui.centerlineVisibilityButton.setIcon(visibilityIcon)
+        self.ui.centerlineVisibilityButton.connect("toggled(bool)", self.onCenterlineVisibilityToggled)
+        self.ui.centerlineThicknessSlider.connect("valueChanged(double)", self.onCenterlineThicknessChanged)
         self.ui.minimumAngleSpinBox.connect("valueChanged(double)", self.updateParameterNodeFromGUI)
         self.ui.applyButton.connect("clicked(bool)", self.onApplyButton)
         self.ui.filterButton.connect("clicked(bool)", self.onFilterButton)
@@ -126,6 +136,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         blocked = self.ui.inputSelector.blockSignals(True)
         self.ui.inputSelector.setCurrentNode(self._parameterNode.GetNodeReference("InputCenterline") if self._parameterNode else None)
         self.ui.inputSelector.blockSignals(blocked)
+        self.observeCenterline(self.ui.inputSelector.currentNode())
         blocked = self.ui.minimumAngleSpinBox.blockSignals(True)
         if self._parameterNode and self._parameterNode.GetParameter("MinimumAngleDegrees"):
             self.ui.minimumAngleSpinBox.value = float(self._parameterNode.GetParameter("MinimumAngleDegrees"))
@@ -156,6 +167,51 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             node = self.ui.inputSelector.currentNode()
             self._parameterNode.SetNodeReferenceID("InputCenterline", node.GetID() if node else None)
             self._parameterNode.SetParameter("MinimumAngleDegrees", str(self.ui.minimumAngleSpinBox.value))
+
+    def observeCenterline(self, centerlineNode):
+        """Follow the display of the selected centerline, so that its eye button and the
+        Centerline thickness slider show it as the Data and Models modules leave it."""
+        if centerlineNode is not self._observedCenterlineNode:
+            if self._observedCenterlineNode is not None:
+                self.removeObserver(self._observedCenterlineNode, slicer.vtkMRMLDisplayableNode.DisplayModifiedEvent,
+                                    self._centerlineDisplayModifiedCallback)
+            self._observedCenterlineNode = centerlineNode
+            if centerlineNode is not None:
+                self.addObserver(centerlineNode, slicer.vtkMRMLDisplayableNode.DisplayModifiedEvent,
+                                 self._centerlineDisplayModifiedCallback)
+        self.refreshCenterlineControls()
+
+    def refreshCenterlineControls(self, caller=None, event=None):
+        """Show whether the selected centerline is drawn, and its line width. The centerline is
+        the user's own model, so nothing of it is changed here, only shown."""
+        centerlineNode = self._observedCenterlineNode
+        display = centerlineNode.GetDisplayNode() if centerlineNode is not None else None
+        button = self.ui.centerlineVisibilityButton
+        blocked = button.blockSignals(True)
+        button.enabled = centerlineNode is not None
+        button.checked = display is not None and bool(display.GetVisibility())
+        button.blockSignals(blocked)
+        slider = self.ui.centerlineThicknessSlider
+        blocked = slider.blockSignals(True)
+        slider.enabled = display is not None
+        if display is not None:
+            slider.value = display.GetLineWidth()
+        slider.blockSignals(blocked)
+
+    def onCenterlineVisibilityToggled(self, visible):
+        """Show or hide the selected centerline, as its eye icon in the Data module does."""
+        centerlineNode = self._observedCenterlineNode
+        if centerlineNode is None:
+            return
+        if centerlineNode.GetDisplayNode() is None:
+            centerlineNode.CreateDefaultDisplayNodes()
+        centerlineNode.SetDisplayVisibility(visible)
+
+    def onCenterlineThicknessChanged(self, lineWidth):
+        """Set the line width of the selected centerline, as the Models module does."""
+        display = self._observedCenterlineNode.GetDisplayNode() if self._observedCenterlineNode is not None else None
+        if display is not None:
+            display.SetLineWidth(lineWidth)
 
     def annotationDisplayNodes(self):
         elements = {"CenterlineJunctionAngleMarkup": None,
@@ -2024,7 +2080,7 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                      self.test_VectorControlPointsSurviveDeletion,
                      self.test_VectorMarkupObservationLifetime,
                      self.test_DisplayControls, self.test_DisplayControlsDrawOnce, self.test_DisplaySizes,
-                     self.test_AngleColorRange]:
+                     self.test_CenterlineDisplay, self.test_AngleColorRange]:
             self.setUp()
             test()
 
@@ -2216,6 +2272,123 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
             newAngleDisplays = displayNodes("CenterlineJunctionAngleMarkup")
             self.assertFalse(set(newAngleDisplays) & set(angleDisplays))
             assertSizes(newAngleDisplays, displayNodes("CenterlineJunctionAngleVectors"), 4.5, 1.5, 0.3)
+        finally:
+            widget.cleanup()
+
+    def test_CenterlineDisplay(self):
+        """The eye button and the thickness slider show and set the selected centerline's own
+        display, follow the Data and Models modules, and change nothing until they are used."""
+        widget = CenterlineJunctionAnglesWidget()
+        try:
+            def centerlineModel(name, lineWidth, visible):
+                points = vtk.vtkPoints()
+                lines = vtk.vtkCellArray()
+                lines.InsertNextCell(3)
+                for position in ((0.0, 0.0, 0.0), (0.0, 10.0, 0.0), (5.0, 20.0, 0.0)):
+                    lines.InsertCellPoint(points.InsertNextPoint(position))
+                polyData = vtk.vtkPolyData()
+                polyData.SetPoints(points)
+                polyData.SetLines(lines)
+                node = slicer.modules.models.logic().AddModel(polyData)
+                node.SetName(name)
+                node.GetDisplayNode().SetLineWidth(lineWidth)
+                node.GetDisplayNode().SetVisibility(visible)
+                return node
+
+            # Drawn at 3 as Extract Centerline draws it, and another hidden at 6.
+            first = centerlineModel("First centerline", 3.0, True)
+            second = centerlineModel("Second centerline", 6.0, False)
+            button = widget.ui.centerlineVisibilityButton
+            slider = widget.ui.centerlineThicknessSlider
+            shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+            pluginHandler = slicer.qSlicerSubjectHierarchyPluginHandler.instance()
+
+            def setEye(node, visible):
+                """Click the eye icon of a node in the Data module."""
+                itemId = shNode.GetItemByDataNode(node)
+                pluginHandler.getOwnerPluginForSubjectHierarchyItem(itemId).setDisplayVisibility(itemId, visible)
+
+            # With no centerline selected, there is nothing to show or size.
+            widget.ui.inputSelector.setCurrentNode(None)
+            self.assertFalse(button.enabled)
+            self.assertFalse(slider.enabled)
+
+            # Selecting a centerline shows its own state and changes nothing of it.
+            displayModified = first.GetDisplayNode().GetMTime()
+            widget.ui.inputSelector.setCurrentNode(first)
+            self.assertTrue(button.enabled)
+            self.assertTrue(button.checked)
+            self.assertTrue(slider.enabled)
+            self.assertEqual(slider.value, 3.0)
+            self.assertEqual(first.GetDisplayNode().GetMTime(), displayModified)
+
+            # The button shows and hides it as the Data module's eye icon does, and follows that icon.
+            button.click()
+            self.assertFalse(first.GetDisplayNode().GetVisibility())
+            self.assertFalse(button.checked)
+            button.click()
+            self.assertTrue(first.GetDisplayNode().GetVisibility())
+            setEye(first, 0)
+            self.assertFalse(button.checked)
+            setEye(first, 1)
+            self.assertTrue(button.checked)
+
+            # The slider sets its line width, and follows a width set elsewhere, as in the Models module.
+            slider.value = 8.0
+            self.assertEqual(first.GetDisplayNode().GetLineWidth(), 8.0)
+            first.GetDisplayNode().SetLineWidth(5.0)
+            self.assertEqual(slider.value, 5.0)
+            # The display options of the angles leave the centerline alone.
+            widget.applyDisplayControls()
+            self.assertEqual(first.GetDisplayNode().GetLineWidth(), 5.0)
+            self.assertTrue(first.GetDisplayNode().GetVisibility())
+
+            # Another centerline is shown as it is, and the first one is no longer followed.
+            widget.ui.inputSelector.setCurrentNode(second)
+            self.assertFalse(button.checked)
+            self.assertEqual(slider.value, 6.0)
+            self.assertEqual(second.GetDisplayNode().GetLineWidth(), 6.0)
+            self.assertFalse(second.GetDisplayNode().GetVisibility())
+            first.GetDisplayNode().SetLineWidth(2.0)
+            setEye(first, 0)
+            self.assertEqual(slider.value, 6.0)
+            self.assertFalse(button.checked)
+            button.click()
+            self.assertTrue(second.GetDisplayNode().GetVisibility())
+            self.assertFalse(first.GetDisplayNode().GetVisibility())
+
+            # The panel follows the centerline of the parameter node, as when a scene is loaded.
+            widget._parameterNode.SetNodeReferenceID("InputCenterline", first.GetID())
+            self.assertIs(widget.ui.inputSelector.currentNode(), first)
+            self.assertFalse(button.checked)
+            self.assertEqual(slider.value, 2.0)
+
+            # A model without a display node can be shown, which gives it one.
+            bare = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", "Bare centerline")
+            widget.ui.inputSelector.setCurrentNode(bare)
+            self.assertTrue(button.enabled)
+            self.assertFalse(button.checked)
+            self.assertFalse(slider.enabled)
+            button.click()
+            self.assertIsNotNone(bare.GetDisplayNode())
+            self.assertTrue(bare.GetDisplayNode().GetVisibility())
+            self.assertTrue(button.checked)
+            self.assertTrue(slider.enabled)
+
+            # A selected centerline that is deleted is no longer observed, and the panel follows
+            # the model the selector moves to.
+            widget.ui.inputSelector.setCurrentNode(second)
+            slicer.mrmlScene.RemoveNode(second)
+            self.assertIsNot(widget._observedCenterlineNode, second)
+            self.assertIs(widget._observedCenterlineNode, widget.ui.inputSelector.currentNode())
+            self.assertFalse([observation for observation in widget.Observations
+                              if observation[2] == widget._centerlineDisplayModifiedCallback and observation[0] is second])
+            # Clearing the selection leaves nothing to show or size, and nothing observed.
+            widget.ui.inputSelector.setCurrentNode(None)
+            self.assertFalse(button.enabled)
+            self.assertFalse(slider.enabled)
+            self.assertFalse([observation for observation in widget.Observations
+                              if observation[2] == widget._centerlineDisplayModifiedCallback])
         finally:
             widget.cleanup()
 
