@@ -204,7 +204,10 @@ class ExtractCenterlineWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         The changes are saved into the parameter node (so that they are restored when the scene is saved and loaded).
         """
 
-        if self._parameterNode is None:
+        # While the GUI is being updated from the parameter node, each widget it sets reports its
+        # change here. Writing the GUI back then would copy every widget not yet updated - still
+        # showing the previous parameter node - into this one.
+        if self._parameterNode is None or self.updatingGUIFromParameterNode:
             return
 
         for nodeSelector, roleName in self.nodeSelectors:
@@ -1156,6 +1159,9 @@ class ExtractCenterlineTest(ScriptedLoadableModuleTest):
     straight afterwards. The surface it works on is the one ClipVesselTest uses, so the two run
     one after the other.
 
+    Before it, a quick check that switching between parameter sets in the panel leaves each with
+    its own nodes and settings.
+
     The options are covered in Testing/Python, as separate files so that a failure names the
     behaviour that broke rather than the one long run it happened during.
 
@@ -1171,6 +1177,9 @@ class ExtractCenterlineTest(ScriptedLoadableModuleTest):
     def runTest(self):
         """Run as few or as many tests as needed here.
         """
+        self.setUp()
+        self.test_ExtractCenterlineParameterSets()
+        # Last, so that the scene it leaves is the one Clip Vessel finds.
         self.setUp()
         self.test_ExtractCenterline1()
 
@@ -1188,6 +1197,109 @@ class ExtractCenterlineTest(ScriptedLoadableModuleTest):
         except RuntimeError:
             pass
         return slicer.util.getModuleWidget("ExtractCenterline")
+
+    def test_ExtractCenterlineParameterSets(self):
+        """Switching between parameter sets leaves each with its own nodes and settings.
+
+        A scene that extracts two centerlines holds two parameter sets, each pointing at its own
+        surface and outputs. Showing one in the panel must not write into it what the panel
+        showed before, or Apply then writes one surface's centerline over the other's outputs.
+        Nothing is computed, so the nodes need no data.
+        """
+        self.delayDisplay("Starting the parameter set test")
+
+        widget = self.moduleWidget()
+
+        outputClassNames = {
+            "EndPoints": "vtkMRMLMarkupsFiducialNode",
+            "NetworkModel": "vtkMRMLModelNode",
+            "NetworkCurve": "vtkMRMLMarkupsCurveNode",
+            "NetworkProperties": "vtkMRMLTableNode",
+            "CenterlineModel": "vtkMRMLModelNode",
+            "CenterlineCurve": "vtkMRMLMarkupsCurveNode",
+            "CenterlineProperties": "vtkMRMLTableNode",
+            "PreprocessedSurface": "vtkMRMLModelNode",
+            "MeshErrors": "vtkMRMLMarkupsFiducialNode",
+            "VoronoiDiagram": "vtkMRMLModelNode",
+        }
+
+        # The second set's input is a segment, and not the first one, so that a segment the
+        # segment selector picks by itself would show.
+        segmentationNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", "Vessels")
+        segmentationNode.GetSegmentation().AddEmptySegment("first", "first")
+        segmentationNode.GetSegmentation().AddEmptySegment("second", "second")
+        inputs = [
+            (slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", "Surface 1"), ""),
+            (segmentationNode, "second"),
+        ]
+
+        # Settings that differ in every value between the two sets.
+        settings = [
+            {"TargetNumberOfPoints": 5000.0, "DecimationAggressiveness": 4.0, "CurveSamplingDistance": 1.0,
+             "PreprocessInputSurface": "true", "SubdivideInputSurface": "false"},
+            {"TargetNumberOfPoints": 8000.0, "DecimationAggressiveness": 6.5, "CurveSamplingDistance": 0.5,
+             "PreprocessInputSurface": "false", "SubdivideInputSurface": "true"},
+        ]
+
+        # Each set is made, shown, and then filled in while it is shown, as a user picking its
+        # nodes in the panel does.
+        parameterSets = []
+        for index, ((inputNode, segmentId), setting) in enumerate(zip(inputs, settings), start=1):
+            references = {"InputSurface": inputNode}
+            for roleName, className in outputClassNames.items():
+                references[roleName] = slicer.mrmlScene.AddNewNodeByClass(className, f"{roleName} {index}")
+
+            parameterNode = slicer.vtkMRMLScriptedModuleNode()
+            parameterNode.SetName(f"ExtractCenterline {index}")
+            parameterNode.SetAttribute("ModuleName", "ExtractCenterline")
+            slicer.mrmlScene.AddNode(parameterNode)
+            widget.ui.parameterNodeSelector.setCurrentNode(parameterNode)
+
+            for roleName, node in references.items():
+                parameterNode.SetNodeReferenceID(roleName, node.GetID())
+            parameterNode.SetParameter("InputSegmentID", segmentId)
+            for parameterName, value in setting.items():
+                parameterNode.SetParameter(parameterName, str(value))
+            parameterSets.append((parameterNode, references, segmentId, setting))
+
+        def differences(parameterNode, references, segmentId, setting):
+            """What the parameter node, or the panel showing it, holds that it was not given."""
+            found = []
+            for roleName, node in references.items():
+                referenced = parameterNode.GetNodeReference(roleName)
+                if referenced is not node:
+                    found.append(f"{roleName} is {referenced.GetName() if referenced else None}, not {node.GetName()}")
+            for nodeSelector, roleName in widget.nodeSelectors:
+                shown = nodeSelector.currentNode()
+                if shown is not references[roleName]:
+                    found.append(f"the panel shows {shown.GetName() if shown else None} as {roleName}")
+            if parameterNode.GetParameter("InputSegmentID") != segmentId:
+                found.append(f"InputSegmentID is {parameterNode.GetParameter('InputSegmentID')!r}, not {segmentId!r}")
+            for parameterName, value in setting.items():
+                stored = parameterNode.GetParameter(parameterName)
+                if isinstance(value, float) and stored and abs(float(stored) - value) < 1e-6:
+                    continue
+                if stored != value:
+                    found.append(f"{parameterName} is {stored!r}, not {value!r}")
+            return found
+
+        # The second set is on show. Back to the first, and between the two once more: each has to
+        # come back as it was left.
+        for parameterNode, references, segmentId, setting in parameterSets + parameterSets:
+            widget.ui.parameterNodeSelector.setCurrentNode(parameterNode)
+            self.assertIs(widget.ui.parameterNodeSelector.currentNode(), parameterNode)
+            found = differences(parameterNode, references, segmentId, setting)
+            if found:
+                self.fail(f"switching to {parameterNode.GetName()} changed it:\n  " + "\n  ".join(found))
+
+        # What is changed in the panel still reaches the set on show.
+        centerlineModelNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", "Another centerline")
+        widget.ui.outputCenterlineModelSelector.setCurrentNode(centerlineModelNode)
+        widget.ui.decimationAggressivenessWidget.value = 9.0
+        self.assertIs(parameterNode.GetNodeReference("CenterlineModel"), centerlineModelNode)
+        self.assertEqual(float(parameterNode.GetParameter("DecimationAggressiveness")), 9.0)
+
+        self.delayDisplay("Test passed. Each parameter set kept its own nodes and settings.")
 
     def test_ExtractCenterline1(self):
         """Extract a centerline from a real vessel, and leave it in the scene ready to be clipped."""
