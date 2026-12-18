@@ -22,11 +22,12 @@ class CenterlineJunctionAngles(ScriptedLoadableModule):
         self.parent.dependencies = []
         self.parent.contributors = ["Aaron Brown"]
         self.parent.helpText = _("Measure angles between branches of a centerline model. "
-            "Select a model from Extract Centerline and click Compute. "
+            "Select a model from Extract Centerline and click Compute, "
+            "or click Add manual angle to measure the angle between two vectors drawn on the centerline. "
             'See the <a href="https://github.com/vmtk/SlicerExtension-VMTK/blob/master/Docs/CenterlineJunctionAngles.md">documentation</a>.')
         self.parent.acknowledgementText = _("Uses VMTK bifurcation reference systems and bifurcation vectors.")
         # The right-click menus of an angle offer to add it to the angle list or take it out,
-        # and to hide it or show it again.
+        # to hide it or show it again, and to delete a manual angle.
         slicer.app.connect("startupCompleted()", registerSubjectHierarchyPlugin)
 
 
@@ -46,7 +47,15 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self._vectorInteractionEndedCallback = self.onVectorInteractionEnded
         self._anglePointPositionUndefinedCallback = self.onAnglePointPositionUndefined
         self._angleDisplayModifiedCallback = self.onAngleDisplayModified
+        self._manualAngleModifiedCallback = self.onManualAngleModified
         self._centerlineDisplayModifiedCallback = self.refreshCenterlineControls
+        self._interactionModeChangedCallback = self.onManualPlacementInteractionModeChanged
+        # The manual angle being placed: its number, its two vectors and the place mode
+        # persistence to give back, or None.
+        self._manualPlacement = None
+        self._manualAngleNames = {}
+        self._centerlineSegments = None
+        self._centerlineSegmentsKey = None
         self._observedCenterlineNode = None
         self._observedVectorMarkupIds = set()
         self._observedAngleMarkupIds = set()
@@ -77,6 +86,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self.ui.centerlineThicknessSlider.connect("valueChanged(double)", self.onCenterlineThicknessChanged)
         self.ui.minimumAngleSpinBox.connect("valueChanged(double)", self.updateParameterNodeFromGUI)
         self.ui.applyButton.connect("clicked(bool)", self.onApplyButton)
+        self.ui.addManualAngleButton.connect("toggled(bool)", self.onAddManualAngleToggled)
         self.ui.filterButton.connect("clicked(bool)", self.onFilterButton)
         self.ui.showAllButton.connect("clicked(bool)", self.onShowAllButton)
         self.ui.resetSelectedVectorButton.connect("clicked(bool)", self.onResetSelectedVector)
@@ -89,6 +99,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         for name in savedCheckBoxNames:
             getattr(self.ui, name).connect("toggled(bool)", self.onDisplayControlsChanged)
         self.ui.vectorColorButton.connect("colorChanged(QColor)", self.onDisplayControlsChanged)
+        self.ui.manualVectorColorButton.connect("colorChanged(QColor)", self.onDisplayControlsChanged)
         for sliderName, parameterName, defaultValue, sliderFactor in sizeSliders:
             getattr(self.ui, sliderName).connect("valueChanged(double)", self.onDisplayControlsChanged)
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndBatchProcessEvent, self.onSceneBatchProcessEnded)
@@ -97,6 +108,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self.refreshBranchOrderControls()
 
     def cleanup(self):
+        self.endManualPlacement(removeVectors=True)
         self.removeObservers()
 
     def enter(self):
@@ -113,6 +125,8 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         self.refreshAngleListControls()
 
     def onSceneStartClose(self, caller, event):
+        # The scene takes the vectors of a manual angle being placed with it.
+        self.endManualPlacement(removeVectors=False)
         self.setParameterNode(None)
         self.releaseVectorObservations()
         self.logic.clearCache()
@@ -146,11 +160,14 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             blocked = control.blockSignals(True)
             control.checked = not self._parameterNode or self._parameterNode.GetParameter(name) != "0"
             control.blockSignals(blocked)
-        value = self._parameterNode.GetParameter("vectorColorButton") if self._parameterNode else ""
-        color = [float(component) for component in value.split()] if value else bifurcationVectorColor
-        blocked = self.ui.vectorColorButton.blockSignals(True)
-        self.ui.vectorColorButton.color = qt.QColor.fromRgbF(*color)
-        self.ui.vectorColorButton.blockSignals(blocked)
+        for buttonName, defaultColor in (("vectorColorButton", bifurcationVectorColor),
+                                         ("manualVectorColorButton", manualVectorColor)):
+            value = self._parameterNode.GetParameter(buttonName) if self._parameterNode else ""
+            color = [float(component) for component in value.split()] if value else defaultColor
+            button = getattr(self.ui, buttonName)
+            blocked = button.blockSignals(True)
+            button.color = qt.QColor.fromRgbF(*color)
+            button.blockSignals(blocked)
         for sliderName, parameterName, defaultValue, sliderFactor in sizeSliders:
             value = self._parameterNode.GetParameter(parameterName) if self._parameterNode else ""
             slider = getattr(self.ui, sliderName)
@@ -158,6 +175,9 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             slider.value = (float(value) if value else defaultValue) * sliderFactor
             slider.blockSignals(blocked)
         self.ui.applyButton.enabled = self.ui.inputSelector.currentNode() is not None
+        # A manual angle being placed can always be cancelled.
+        self.ui.addManualAngleButton.enabled = (self.ui.inputSelector.currentNode() is not None
+                                                or self._manualPlacement is not None)
         self.refreshAngleListControls()
 
     def updateParameterNodeFromGUI(self, *args):
@@ -275,6 +295,12 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                          self._anglePointPositionUndefinedCallback)
         self.addObserver(angleNode, slicer.vtkMRMLDisplayableNode.DisplayModifiedEvent,
                          self._angleDisplayModifiedCallback)
+        if angleNode.GetAttribute(manualAngleAttributeName) == "1":
+            # A manual angle renamed in the Data module renames its vectors and its table row.
+            self.addObserver(angleNode, vtk.vtkCommand.ModifiedEvent, self._manualAngleModifiedCallback)
+            self._observedAngleMarkupIds.add(angleNode.GetID())
+            self.onManualAngleModified(angleNode)
+            return
         self._observedAngleMarkupIds.add(angleNode.GetID())
 
     def onAngleDisplayModified(self, angleNode, event=None):
@@ -364,12 +390,20 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         if removedNode is not None and "1" in (removedNode.GetAttribute(angleListAttributeName),
                                                removedNode.GetAttribute(hiddenAngleAttributeName)):
             self.refreshAngleListControls()
+        if (removedNode is not None and removedNode.GetAttribute(manualAngleAttributeName) == "1"
+                and not slicer.mrmlScene.IsClosing()):
+            self.removeManualAngleRemains(removedNode)
+        if (removedNode is not None and removedNode.GetAttribute(manualVectorAttributeName) == "1"
+                and not slicer.mrmlScene.IsClosing()):
+            self.removeManualAngleOfVector(removedNode)
         if removedNode is not None and removedNode.GetID() in self._observedAngleMarkupIds:
             self.removeObserver(removedNode, slicer.vtkMRMLMarkupsNode.PointPositionUndefinedEvent,
                                 self._anglePointPositionUndefinedCallback)
             self.removeObserver(removedNode, slicer.vtkMRMLDisplayableNode.DisplayModifiedEvent,
                                 self._angleDisplayModifiedCallback)
+            self.removeObserver(removedNode, vtk.vtkCommand.ModifiedEvent, self._manualAngleModifiedCallback)
             self._observedAngleMarkupIds.discard(removedNode.GetID())
+            self._manualAngleNames.pop(removedNode.GetID(), None)
             return
         if removedNode is None or removedNode.GetID() not in self._observedVectorMarkupIds:
             return
@@ -388,10 +422,11 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         """Stop following annotations that are no longer the ones the panel drives."""
         for callback in (self._vectorMarkupModifiedCallback, self._vectorInteractionStartedCallback,
                          self._vectorInteractionEndedCallback, self._anglePointPositionUndefinedCallback,
-                         self._angleDisplayModifiedCallback):
+                         self._angleDisplayModifiedCallback, self._manualAngleModifiedCallback):
             self.removeObservers(callback)
         self._observedVectorMarkupIds.clear()
         self._observedAngleMarkupIds.clear()
+        self._manualAngleNames.clear()
         self._interactingVectorMarkupIds.clear()
         self._lastTouchedVectorMarkupId = None
         self._annotationIndex = None
@@ -617,14 +652,19 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         angleNode.GetDisplayNode().SetColor(color)
         angleNode.GetDisplayNode().SetSelectedColor(color)
 
-    def onVectorMarkupModified(self, vectorNode, event=None):
+    @vtk.calldata_type(vtk.VTK_INT)
+    def onVectorMarkupModified(self, vectorNode, event=None, pointIndex=None):
         """Follow a dragged branch vector into every angle measured from that branch.
 
         This runs for every move of a handle. The threshold is not reapplied here, so an
         annotation does not disappear from under the cursor while it is being edited. The
         table is rewritten once the handle is let go rather than on every move, which keeps
-        a drag responsive while a large table is shown.
+        a drag responsive while a large table is shown. A manual vector has its own way,
+        since it belongs to no branch (see onManualVectorModified).
         """
+        if vectorNode.GetAttribute(manualVectorAttributeName) == "1":
+            self.onManualVectorModified(vectorNode, pointIndex)
+            return
         if self._updatingAnnotation or vectorNode.GetNumberOfDefinedControlPoints(True) != 2:
             return
         # Reset acts on the vector moved or selected last, so it needs no selecting after a drag.
@@ -650,6 +690,11 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
     def onVectorInteractionEnded(self, vectorNode, event=None):
         """A handle has been let go, so the measurement it now gives is written into the table."""
         self._interactingVectorMarkupIds.discard(vectorNode.GetID())
+        if vectorNode.GetAttribute(manualVectorAttributeName) == "1":
+            angleNode = vectorNode.GetNodeReference(manualAngleReferenceRole)
+            if angleNode is not None:
+                self.writeManualAngleRow(angleNode)
+            return
         angleNodesByBranch, vectorNodeByBranch = self.annotationIndex()
         branchKey = (vectorNode.GetAttribute("BifurcationGroupId"), vectorNode.GetAttribute("BranchGroupId"))
         self.updateJunctionAnglesTableRows(angleNodesByBranch.get(branchKey, []), vectorNodeByBranch)
@@ -764,14 +809,16 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         after it has been dragged: a click on a handle does not select it, and selecting it
         takes its context menu. Where no vector has been touched since the angles were
         computed or the scene was opened, it is a vector one of whose handles is selected
-        or under the pointer.
+        or under the pointer. A manual vector was put where it is by hand, so it has
+        nowhere to be reset to and is never chosen.
         """
         lastTouchedNode = (slicer.mrmlScene.GetNodeByID(self._lastTouchedVectorMarkupId)
                            if self._lastTouchedVectorMarkupId else None)
         if lastTouchedNode is not None and lastTouchedNode.GetID() in self._observedVectorMarkupIds:
             return lastTouchedNode
         for node, control in self.annotationDisplayNodes():
-            if node.GetAttribute("CenterlineJunctionAngleVectors") != "1":
+            if (node.GetAttribute("CenterlineJunctionAngleVectors") != "1"
+                    or node.GetAttribute(manualVectorAttributeName) == "1"):
                 continue
             displayNode = node.GetDisplayNode()
             if (displayNode.GetActiveComponentType() != slicer.vtkMRMLMarkupsDisplayNode.ComponentNone
@@ -828,9 +875,10 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             with slicer.util.NodeModify(self._parameterNode):
                 for name in savedCheckBoxNames:
                     self._parameterNode.SetParameter(name, "1" if getattr(self.ui, name).checked else "0")
-                color = self.ui.vectorColorButton.color
-                self._parameterNode.SetParameter("vectorColorButton", " ".join(str(value) for value in
-                                                 (color.redF(), color.greenF(), color.blueF())))
+                for buttonName in ("vectorColorButton", "manualVectorColorButton"):
+                    color = getattr(self.ui, buttonName).color
+                    self._parameterNode.SetParameter(buttonName, " ".join(str(value) for value in
+                                                     (color.redF(), color.greenF(), color.blueF())))
                 for sliderName, parameterName, defaultValue, sliderFactor in sizeSliders:
                     self._parameterNode.SetParameter(parameterName, str(self.displaySize(parameterName)))
                 self._parameterNode.SetParameter("HiddenBranchOrders", " ".join(
@@ -862,6 +910,10 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
         angleTextScale = self.displaySize("AngleTextScale")
         angleLineThickness = self.displaySize("AngleLineThickness")
         vectorLineThickness = self.displaySize("VectorLineThickness")
+        vectorColors = {}
+        for manual, buttonName in ((False, "vectorColorButton"), (True, "manualVectorColorButton")):
+            qcolor = getattr(self.ui, buttonName).color
+            vectorColors[manual] = (qcolor.redF(), qcolor.greenF(), qcolor.blueF())
         # The views are drawn once, after every annotation has been changed: a view asked to draw
         # again and again from one long call draws at its frame rate regardless, and drawing a
         # large tree takes far longer than changing it.
@@ -877,8 +929,7 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                 display.SetVisibility(shown)
                 if control != "showVectors":
                     continue
-                qcolor = self.ui.vectorColorButton.color
-                color = (qcolor.redF(), qcolor.greenF(), qcolor.blueF())
+                color = vectorColors[node.GetAttribute(manualVectorAttributeName) == "1"]
                 display.SetColor(color)
                 if node.IsA("vtkMRMLMarkupsNode"):
                     display.SetSelectedColor(color)
@@ -911,12 +962,14 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
                     # The panel follows one output at a time, so the vectors of the previous
                     # one stop being observed as soon as this one takes over.
                     self.releaseVectorObservations()
+                    previousOutputSetId = self._parameterNode.GetParameter("ActiveOutputSetId")
                     self._parameterNode.SetParameter("ActiveOutputSetId", outputSetId)
                     self.logic.populateJunctionAnglesTable(tableNode, junctionAngles)
                     self.updateProgress(progressDialog, _("Creating junction angle annotations..."), 80)
                     angleFolder = self._createSubjectHierarchyFolderNode(label + _(" annotations"))
                     self._createJunctionAngleGroupComponents(
                         junctionAngles, self.logic.computeBifurcationVectors(), angleFolder, outputSetId)
+                    self.adoptManualAngles(previousOutputSetId, outputSetId)
                 finally:
                     slicer.mrmlScene.EndState(slicer.mrmlScene.BatchProcessState)
                 self.refreshBranchOrderControls()
@@ -1109,6 +1162,588 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
             count += int(visible)
         self.applyDisplayControls()
         return count
+
+    # Manual angles. A manual angle is measured between two vectors the user draws, each by a
+    # click on its start and one on its end, rather than between two branches of a bifurcation.
+    # Its vectors are line markups like the bifurcation vectors, and the angle a locked angle
+    # markup like the computed ones, so the display options, the angle list, hiding and the
+    # table treat it as they treat those. What differs is said where it differs.
+
+    @staticmethod
+    def manualVectorNodes(angleNode):
+        """The two vectors of a manual angle; either is None where it has been deleted."""
+        return [angleNode.GetNodeReference(role) for role in manualVectorReferenceRoles]
+
+    @staticmethod
+    def manualVectorName(angleName, vectorIndex):
+        return _("{name}: vector {index}").format(name=angleName, index=vectorIndex)
+
+    @staticmethod
+    def manualAngleNodes(outputSetId):
+        """The manual angles of an output."""
+        return [node for node in slicer.util.getNodesByClass("vtkMRMLMarkupsAngleNode")
+                if node.GetAttribute(manualAngleAttributeName) == "1" and node.GetAttribute("OutputSetId") == outputSetId]
+
+    @staticmethod
+    def nextManualAngleNumber():
+        """The number of the next manual angle: one more than the highest in the scene, so that no
+        two manual angles share one."""
+        numbers = [int(node.GetAttribute("ManualAngleNumber") or 0)
+                   for node in slicer.util.getNodesByClass("vtkMRMLMarkupsNode")
+                   if "1" in (node.GetAttribute(manualAngleAttributeName), node.GetAttribute(manualVectorAttributeName))]
+        return max(numbers, default=0) + 1
+
+    def setAddManualAngleButtonChecked(self, checked):
+        """Show on the button whether a manual angle is being placed, without starting or cancelling one."""
+        button = self.ui.addManualAngleButton
+        blocked = button.blockSignals(True)
+        button.checked = checked
+        button.text = _("Cancel manual angle") if checked else _("Add manual angle")
+        button.blockSignals(blocked)
+        button.enabled = checked or self.ui.inputSelector.currentNode() is not None
+
+    def onAddManualAngleToggled(self, checked):
+        if checked:
+            self.startManualAngle()
+        else:
+            self.cancelManualAngle()
+
+    def startManualAngle(self):
+        """Start placing a manual angle: four clicks, the start and the end of its first vector,
+        then those of its second.
+
+        Each vector is placed in Slicer's own place mode, one at a time. Place mode leaves by
+        itself once a vector has both its ends, which is when the next vector is placed or the
+        angle made (see continueManualPlacement); place mode left in any other way, with Escape,
+        a right-click or the toolbar, cancels the manual angle. Place mode is set not to be
+        persistent while the angle is placed, since a persistent one would go on to a new line
+        markup of its own after the first vector, and is given back as it was afterwards.
+        """
+        if self._manualPlacement is not None:
+            return
+        centerlineNode = self.ui.inputSelector.currentNode()
+        if centerlineNode is None:
+            self.setAddManualAngleButtonChecked(False)
+            slicer.util.infoDisplay(_("Select the input centerline first: the vectors of a manual angle snap to it."))
+            return
+        if not self.ui.showVectors.checked:
+            # A manual angle is placed, and edited afterwards, by its vectors.
+            self.ui.showVectors.checked = True
+        number = self.nextManualAngleNumber()
+        name = _("Manual angle {number}").format(number=number)
+        outputSetId = self._parameterNode.GetParameter("ActiveOutputSetId") if self._parameterNode else ""
+        vectorNodes = [self._createManualVectorMarkup(name, number, vectorIndex, outputSetId) for vectorIndex in (1, 2)]
+        interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+        self._manualPlacement = {"number": number, "name": name,
+                                 "vectorIds": [vectorNode.GetID() for vectorNode in vectorNodes],
+                                 "persistence": interactionNode.GetPlaceModePersistence(), "placing": 0}
+        for vectorNode in vectorNodes:
+            self.observeVectorMarkup(vectorNode)
+        self.addObserver(interactionNode, interactionNode.InteractionModeChangedEvent,
+                         self._interactionModeChangedCallback)
+        self.setAddManualAngleButtonChecked(True)
+        self.placeManualVector(0)
+
+    def placeManualVector(self, vectorIndex):
+        """Put Slicer in place mode for one vector of the manual angle being placed."""
+        placement = self._manualPlacement
+        vectorNode = slicer.mrmlScene.GetNodeByID(placement["vectorIds"][vectorIndex])
+        placement["placing"] = vectorIndex
+        selectionNode = slicer.app.applicationLogic().GetSelectionNode()
+        selectionNode.SetReferenceActivePlaceNodeClassName("vtkMRMLMarkupsLineNode")
+        selectionNode.SetActivePlaceNodeID(vectorNode.GetID())
+        interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+        interactionNode.SetPlaceModePersistence(0)
+        interactionNode.SetCurrentInteractionMode(interactionNode.Place)
+        slicer.util.showStatusMessage(_("{name}: click the start of vector {index}, then its end.").format(
+            name=placement["name"], index=vectorIndex + 1))
+
+    def onManualPlacementInteractionModeChanged(self, interactionNode, event=None):
+        """Place mode has been left or entered while a manual angle is placed.
+
+        What follows is decided once the event is over, since place mode is left from inside
+        Slicer's placing of the last point of a vector.
+        """
+        if self._manualPlacement is None or interactionNode.GetCurrentInteractionMode() == interactionNode.Place:
+            return
+        qt.QTimer.singleShot(0, self.continueManualPlacement)
+
+    def continueManualPlacement(self):
+        """Go on from a vector whose placing has ended: to the second vector, to the angle, or,
+        where the vector was left unfinished, to cancelling the manual angle."""
+        placement = self._manualPlacement
+        interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+        if placement is None or interactionNode.GetCurrentInteractionMode() == interactionNode.Place:
+            return
+        vectorNodes = [slicer.mrmlScene.GetNodeByID(vectorId) for vectorId in placement["vectorIds"]]
+        if None in vectorNodes or vectorNodes[placement["placing"]].GetNumberOfDefinedControlPoints() < 2:
+            self.cancelManualAngle()
+        elif placement["placing"] == 0:
+            self.placeManualVector(1)
+        else:
+            self.finishManualAngle()
+
+    def endManualPlacement(self, removeVectors):
+        """Stop placing a manual angle, give back the place mode persistence, and remove the
+        vectors placed so far where asked to."""
+        placement = self._manualPlacement
+        if placement is None:
+            return
+        self._manualPlacement = None
+        interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+        self.removeObserver(interactionNode, interactionNode.InteractionModeChangedEvent,
+                            self._interactionModeChangedCallback)
+        if interactionNode.GetCurrentInteractionMode() == interactionNode.Place:
+            interactionNode.SwitchToViewTransformMode()
+        interactionNode.SetPlaceModePersistence(placement["persistence"])
+        selectionNode = slicer.app.applicationLogic().GetSelectionNode()
+        if selectionNode.GetActivePlaceNodeID() in placement["vectorIds"]:
+            selectionNode.SetActivePlaceNodeID(None)
+        if removeVectors:
+            for vectorId in placement["vectorIds"]:
+                vectorNode = slicer.mrmlScene.GetNodeByID(vectorId)
+                if vectorNode is not None:
+                    slicer.mrmlScene.RemoveNode(vectorNode)
+        if hasattr(self, "ui"):
+            self.setAddManualAngleButtonChecked(False)
+
+    def cancelManualAngle(self):
+        placement = self._manualPlacement
+        if placement is None:
+            self.setAddManualAngleButtonChecked(False)
+            return
+        self.endManualPlacement(removeVectors=True)
+        slicer.util.showStatusMessage(_("{name} cancelled.").format(name=placement["name"]), 3000)
+
+    def finishManualAngle(self):
+        """Make the angle of the manual angle whose two vectors have been placed, and its table row."""
+        placement = self._manualPlacement
+        vectorNodes = [slicer.mrmlScene.GetNodeByID(vectorId) for vectorId in placement["vectorIds"]]
+        self.endManualPlacement(removeVectors=False)
+        tableNode = self.manualAngleTableNode()
+        outputSetId = tableNode.GetAttribute("OutputSetId")
+        for vectorNode in vectorNodes:
+            # The two ends are the measurement, so they can be dragged but not deleted.
+            vectorNode.SetFixedNumberOfControlPoints(True)
+            vectorNode.SetAttribute("OutputSetId", outputSetId)
+        angleNode = self._createManualAngleMarkup(placement["name"], placement["number"], vectorNodes, outputSetId)
+        self.updateManualAngle(angleNode)
+        self.writeManualAngleRow(angleNode)
+        self.applyDisplayControls()
+        slicer.util.showStatusMessage(_("{name}: {angle:.1f}°").format(
+            name=angleNode.GetName(), angle=angleNode.GetAngleDegrees()), 5000)
+        return angleNode
+
+    def manualAngleTableNode(self):
+        """The table the rows of manual angles go in: that of the active output, made where there
+        is none, so that a manual angle can be measured before anything is computed."""
+        outputSetId = self._parameterNode.GetParameter("ActiveOutputSetId") if self._parameterNode else ""
+        tableNode = self.junctionAnglesTableNode(outputSetId)
+        if tableNode is not None:
+            return tableNode
+        centerlineNode = self.ui.inputSelector.currentNode()
+        label = _("Centerline junction angles")
+        if centerlineNode is not None:
+            label += " - " + centerlineNode.GetName()
+        tableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode", label)
+        tableNode.SetAttribute("CenterlineJunctionAngles", "1")
+        # An output whose table has been deleted keeps its annotations and gets a new table.
+        outputSetId = outputSetId or tableNode.GetID()
+        tableNode.SetAttribute("OutputSetId", outputSetId)
+        self.logic.populateJunctionAnglesTable(tableNode, [])
+        if self._parameterNode:
+            self._parameterNode.SetParameter("ActiveOutputSetId", outputSetId)
+        return tableNode
+
+    def manualAngleFolder(self):
+        """The subject hierarchy folder of the manual angles, made the first time it is needed.
+        It is apart from the folders of a computation, so computing again leaves it alone."""
+        shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+        sceneItemId = shNode.GetSceneItemID()
+        children = vtk.vtkIdList()
+        shNode.GetItemChildren(sceneItemId, children, False)
+        for childIndex in range(children.GetNumberOfIds()):
+            if shNode.GetItemAttribute(children.GetId(childIndex), manualAngleFolderAttributeName) == "1":
+                return children.GetId(childIndex)
+        folderId = shNode.CreateFolderItem(sceneItemId, _("Manual angles"))
+        shNode.SetItemAttribute(folderId, manualAngleFolderAttributeName, "1")
+        return folderId
+
+    def _createManualVectorMarkup(self, angleName, number, vectorIndex, outputSetId):
+        """One vector of a manual angle, empty, to be placed with two clicks. It is styled as a
+        bifurcation vector, in the manual vector color."""
+        vectorNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsLineNode", " ")
+        vectorNode.SetName(self.manualVectorName(angleName, vectorIndex))
+        vectorNode.CreateDefaultDisplayNodes()
+        vectorNode.SetAttribute("CenterlineJunctionAngles", "1")
+        vectorNode.SetAttribute("CenterlineJunctionAngleVectors", "1")
+        vectorNode.SetAttribute(manualVectorAttributeName, "1")
+        vectorNode.SetAttribute("ManualAngleNumber", str(number))
+        vectorNode.SetAttribute("ManualVectorIndex", str(vectorIndex))
+        vectorNode.SetAttribute("OutputSetId", outputSetId)
+        qcolor = self.ui.manualVectorColorButton.color
+        color = (qcolor.redF(), qcolor.greenF(), qcolor.blueF())
+        displayNode = vectorNode.GetDisplayNode()
+        displayNode.SetColor(color)
+        displayNode.SetSelectedColor(color)
+        displayNode.SetOpacity(bifurcationVectorOpacity)
+        displayNode.SetGlyphScale(bifurcationVectorGlyphScale)
+        displayNode.SetLineThickness(self.displaySize("VectorLineThickness"))
+        displayNode.SetPointLabelsVisibility(False)
+        displayNode.SetPropertiesLabelVisibility(False)
+        displayNode.SetOccludedVisibility(True)
+        displayNode.SetOccludedOpacity(occludedOpacity)
+        self._reparentNodeToSubjectHierarchyFolderNode(self.manualAngleFolder(), vectorNode)
+        return vectorNode
+
+    def manualColorRange(self, outputSetId):
+        """The angle range the colors of an output's manual angles are mapped over: that of its
+        computed angles, so that the colors of both compare, or 0-180 degrees where none were computed."""
+        for node in slicer.util.getNodesByClass("vtkMRMLMarkupsAngleNode"):
+            if (node.GetAttribute("CenterlineJunctionAngleMarkup") == "1" and node.GetAttribute("OutputSetId") == outputSetId
+                    and node.GetAttribute(manualAngleAttributeName) != "1" and node.GetAttribute("ColorRangeMinimum")):
+                return float(node.GetAttribute("ColorRangeMinimum")), float(node.GetAttribute("ColorRangeMaximum"))
+        return 0.0, 180.0
+
+    def _createManualAngleMarkup(self, name, number, vectorNodes, outputSetId):
+        """The angle of a manual angle, styled and locked as a computed angle and tied to its two
+        vectors by node references, which keep the tie when the scene is saved or imported."""
+        angleNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsAngleNode", " ")
+        angleNode.SetName(name)
+        angleNode.CreateDefaultDisplayNodes()
+        for pointIndex in range(3):
+            angleNode.AddControlPoint(vtk.vtkVector3d(0.0, 0.0, 0.0))
+            angleNode.SetNthControlPointSelected(pointIndex, False)
+            angleNode.SetNthControlPointLabel(pointIndex, "")
+        self.lockAngleMarkup(angleNode, True)
+        angleNode.SetAttribute("CenterlineJunctionAngles", "1")
+        angleNode.SetAttribute("CenterlineJunctionAngleMarkup", "1")
+        angleNode.SetAttribute(manualAngleAttributeName, "1")
+        angleNode.SetAttribute("ManualAngleNumber", str(number))
+        angleNode.SetAttribute("OutputSetId", outputSetId)
+        angleNode.SetAttribute("ThresholdVisible", "1")
+        colorRange = self.manualColorRange(outputSetId)
+        angleNode.SetAttribute("ColorRangeMinimum", str(colorRange[0]))
+        angleNode.SetAttribute("ColorRangeMaximum", str(colorRange[1]))
+        for role, vectorNode in zip(manualVectorReferenceRoles, vectorNodes):
+            angleNode.SetNodeReferenceID(role, vectorNode.GetID())
+            vectorNode.SetNodeReferenceID(manualAngleReferenceRole, angleNode.GetID())
+        measurement = angleNode.GetMeasurement("angle")
+        if measurement:
+            measurement.SetPrintFormat("%3.1f°")
+        displayNode = angleNode.GetDisplayNode()
+        displayNode.SetGlyphScale(0.7)
+        displayNode.SetLineThickness(self.displaySize("AngleLineThickness"))
+        displayNode.SetPointLabelsVisibility(False)
+        displayNode.SetPropertiesLabelVisibility(True)
+        # The label keeps Slicer's own format, the name and the measurement, so that a manual angle
+        # can be told from a computed one in the views and renaming it names it there too.
+        displayNode.SetTextScale(self.displaySize("AngleTextScale"))
+        displayNode.GetTextProperty().ShadowOn()
+        displayNode.SetOccludedVisibility(True)
+        displayNode.SetOccludedOpacity(occludedOpacity)
+        self._reparentNodeToSubjectHierarchyFolderNode(self.manualAngleFolder(), angleNode)
+        return angleNode
+
+    def manualVectorPositions(self, angleNode):
+        """Start and end of each vector of a manual angle, or None while either is incomplete."""
+        positions = []
+        for vectorNode in self.manualVectorNodes(angleNode):
+            if vectorNode is None or vectorNode.GetNumberOfDefinedControlPoints() < 2:
+                return None
+            positions += [list(vectorNode.GetNthControlPointPositionWorld(pointIndex)) for pointIndex in range(2)]
+        return positions
+
+    def updateManualAngle(self, angleNode):
+        """Lay a manual angle on its two vectors as they are now.
+
+        The angle is read as drawn, from the direction of each vector from its start to its end,
+        so it is in the 0-180 degrees range and 180 degrees means the vectors point opposite ways.
+        Its vertex is midway between the two starts and each ray runs parallel to its vector, as
+        long as it, which puts the arc and the label between the two vectors.
+        """
+        positions = self.manualVectorPositions(angleNode)
+        if positions is None:
+            return
+        start1, end1, start2, end2 = positions
+        vertex = self.logic.manualAngleGeometry(positions)[0]
+        with slicer.util.NodeModify(angleNode):
+            angleNode.SetNthControlPointPositionWorld(0, [vertex[i] + end1[i] - start1[i] for i in range(3)])
+            angleNode.SetNthControlPointPositionWorld(1, vertex)
+            angleNode.SetNthControlPointPositionWorld(2, [vertex[i] + end2[i] - start2[i] for i in range(3)])
+        self.refreshAngleValue(angleNode)
+
+    def writeManualAngleRow(self, angleNode):
+        """Write the table row of a manual angle from its vectors as they are now, adding the row
+        the first time."""
+        tableNode = self.junctionAnglesTableNode(angleNode.GetAttribute("OutputSetId"))
+        positions = self.manualVectorPositions(angleNode)
+        if tableNode is None or positions is None:
+            return
+        wasModifying = tableNode.StartModify()
+        try:
+            self.logic.writeManualAngleRow(tableNode, int(angleNode.GetAttribute("ManualAngleNumber")),
+                                           angleNode.GetName(), positions)
+        finally:
+            tableNode.EndModify(wasModifying)
+
+    def onManualVectorModified(self, vectorNode, pointIndex):
+        """Follow a manual vector as it is placed or dragged.
+
+        The point that moved is snapped to the input centerline where snapping is on, the angle
+        follows the vector, and the table follows once the handle is let go. The threshold is not
+        reapplied, as for a bifurcation vector.
+        """
+        if self._updatingAnnotation:
+            return
+        self._updatingAnnotation = True
+        try:
+            if pointIndex is not None and hasattr(self, "ui") and self.ui.snapToCenterline.checked:
+                self.snapManualVectorPoint(vectorNode, pointIndex)
+            angleNode = vectorNode.GetNodeReference(manualAngleReferenceRole)
+            if angleNode is not None:
+                self.updateManualAngle(angleNode)
+                if vectorNode.GetID() not in self._interactingVectorMarkupIds:
+                    self.writeManualAngleRow(angleNode)
+        finally:
+            self._updatingAnnotation = False
+
+    @staticmethod
+    def pointerInSliceView():
+        """Whether the pointer is over a slice view, where a point is placed on the slice."""
+        layoutManager = slicer.app.layoutManager()
+        if layoutManager is None:
+            return False
+        for viewName in layoutManager.sliceViewNames():
+            sliceWidget = layoutManager.sliceWidget(viewName)
+            if sliceWidget is not None and sliceWidget.sliceView().underMouse():
+                return True
+        return False
+
+    def snapManualVectorPoint(self, vectorNode, pointIndex):
+        """Put a point of a manual vector, while it is placed or dragged, on the input centerline.
+
+        A manual vector belongs to no branch, so the whole centerline is offered, with no limit
+        on how far the point is carried. In a 3D view the part of the centerline nearest the line
+        of sight through the point is taken, as for a bifurcation vector, which takes the vessel
+        under the cursor rather than whichever lies nearest in depth; in a slice view, and where
+        there is no view to look along, the nearest part in space. A point being previewed in
+        place mode stays a preview.
+        """
+        if not 0 <= pointIndex < vectorNode.GetNumberOfControlPoints():
+            return
+        positionStatus = vectorNode.GetNthControlPointPositionStatus(pointIndex)
+        if positionStatus not in (slicer.vtkMRMLMarkupsNode.PositionPreview, slicer.vtkMRMLMarkupsNode.PositionDefined):
+            return
+        segments = self.centerlineSegments(self.ui.inputSelector.currentNode())
+        if segments is None:
+            return
+        position = list(vectorNode.GetNthControlPointPositionWorld(pointIndex))
+        sightDirection = None if self.pointerInSliceView() else self.interactingSightDirection(position)
+        closestPosition = self.closestCenterlinePosition(segments, position, sightDirection)
+        if math.dist(closestPosition, position) > snapTolerance:
+            vectorNode.SetNthControlPointPositionWorld(pointIndex, closestPosition, positionStatus)
+
+    def centerlineSegments(self, centerlineNode):
+        """The segments of a centerline model in world coordinates, each once, as two arrays of ends.
+
+        The lines of a centerline from Extract Centerline run from its root and overlap where they
+        share a trunk, so a segment drawn by several of them is kept once. The segments are read
+        once for each revision of the model and of its transform.
+        """
+        polyData = centerlineNode.GetPolyData() if centerlineNode is not None else None
+        if polyData is None or polyData.GetNumberOfPoints() < 2 or polyData.GetNumberOfLines() == 0:
+            return None
+        transformNode = centerlineNode.GetParentTransformNode()
+        key = (centerlineNode.GetID(), self.logic._modificationTimes(polyData),
+               transformNode.GetID() if transformNode else None, transformNode.GetMTime() if transformNode else None)
+        if key == self._centerlineSegmentsKey:
+            return self._centerlineSegments
+        import numpy as np
+        from vtk.util.numpy_support import vtk_to_numpy
+        points = polyData.GetPoints()
+        if transformNode is not None:
+            transformToWorld = vtk.vtkGeneralTransform()
+            transformNode.GetTransformToWorld(transformToWorld)
+            worldPoints = vtk.vtkPoints()
+            transformToWorld.TransformPoints(points, worldPoints)
+            points = worldPoints
+        coordinates = vtk_to_numpy(points.GetData()).astype(float)
+        lines = polyData.GetLines()
+        connectivity = vtk_to_numpy(lines.GetConnectivityArray()).astype(np.int64)
+        offsets = vtk_to_numpy(lines.GetOffsetsArray()).astype(np.int64)
+        segments = None
+        if len(connectivity) >= 2:
+            # A pair of points that runs from the end of one line to the start of the next is no segment.
+            joined = np.ones(len(connectivity) - 1, dtype=bool)
+            lineEnds = offsets[1:-1] - 1
+            joined[lineEnds[(lineEnds >= 0) & (lineEnds < len(joined))]] = False
+            starts = coordinates[connectivity[:-1][joined]]
+            ends = coordinates[connectivity[1:][joined]]
+            spans = ends - starts
+            kept = np.einsum("ij,ij->i", spans, spans) > minimumVectorLength
+            starts, ends = starts[kept], ends[kept]
+            if len(starts):
+                unused, firstIndices = np.unique(np.round(np.hstack([starts, ends]), 6), axis=0, return_index=True)
+                firstIndices.sort()
+                segments = (starts[firstIndices], ends[firstIndices])
+        self._centerlineSegments = segments
+        self._centerlineSegmentsKey = key
+        return segments
+
+    @staticmethod
+    def closestCenterlinePosition(segments, position, sightDirection=None):
+        """Position on a set of segments nearest a point, or nearest the line of sight through it.
+
+        This is closestPositionOnPolyline and closestPositionAlongSight over every segment of a
+        centerline at once: measured across the line of sight where one is given, with the
+        nearer of two places aimed at equally well, and through space otherwise.
+        """
+        import numpy as np
+        starts, ends = segments
+        position = np.asarray(position, dtype=float)
+        spans = ends - starts
+        lengths2 = np.einsum("ij,ij->i", spans, spans)
+        toStarts = starts - position
+        if sightDirection is None:
+            ratios = np.clip(-np.einsum("ij,ij->i", toStarts, spans) / lengths2, 0.0, 1.0)
+            candidates = starts + spans * ratios[:, None]
+            return candidates[np.argmin(np.linalg.norm(candidates - position, axis=1))].tolist()
+        sight = np.asarray(sightDirection, dtype=float)
+        alongSight = spans @ sight
+        denominators = lengths2 - alongSight * alongSight
+        with np.errstate(divide="ignore", invalid="ignore"):
+            # A segment that runs along the line of sight is aimed at equally well all along, and
+            # its near end is taken.
+            ratios = np.where(denominators > minimumVectorLength,
+                              (alongSight * (toStarts @ sight) - np.einsum("ij,ij->i", spans, toStarts)) / denominators,
+                              0.0)
+        ratios = np.clip(ratios, 0.0, 1.0)
+        candidates = starts + spans * ratios[:, None]
+        toCandidates = candidates - position
+        depths = toCandidates @ sight
+        offsets = np.linalg.norm(toCandidates - depths[:, None] * sight, axis=1)
+        distances = np.linalg.norm(toCandidates, axis=1)
+        aimedAt = np.flatnonzero(offsets <= offsets.min() + sightTieTolerance)
+        return candidates[aimedAt[np.argmin(distances[aimedAt])]].tolist()
+
+    def onManualAngleModified(self, angleNode, event=None):
+        """Follow the name of a manual angle into the names of its vectors and its table row.
+
+        Every change of the angle comes here, its points following a vector included, so only
+        a name that differs from the one last seen is acted on, and only the names are written:
+        a row is not rewritten while a vector is held. This also runs when an angle is first
+        followed, for a rename made while it was not.
+        """
+        name = angleNode.GetName()
+        if self._manualAngleNames.get(angleNode.GetID()) == name:
+            return
+        self._manualAngleNames[angleNode.GetID()] = name
+        for vectorIndex, vectorNode in enumerate(self.manualVectorNodes(angleNode), start=1):
+            if vectorNode is not None and vectorNode.GetName() != self.manualVectorName(name, vectorIndex):
+                vectorNode.SetName(self.manualVectorName(name, vectorIndex))
+        tableNode = self.junctionAnglesTableNode(angleNode.GetAttribute("OutputSetId"))
+        if tableNode is None:
+            return
+        rowIndex = self.logic.manualAngleRowIndex(tableNode, int(angleNode.GetAttribute("ManualAngleNumber")))
+        nameColumn = tableNode.GetTable().GetColumnByName("Name")
+        if rowIndex is not None and nameColumn is not None and nameColumn.GetValue(rowIndex) != name:
+            nameColumn.SetValue(rowIndex, name)
+            tableNode.GetTable().Modified()
+
+    def deleteManualAngle(self, angleNode):
+        """Delete a manual angle, with its two vectors and its table row, once the event that
+        asked for it is over.
+
+        A right-click menu in a view is shown from inside the menu event of the markup that was
+        clicked, and waits there for a choice: a node removed then is freed while that event is
+        still running, which crashes Slicer. Slicer's own Delete posts the removal, which waits
+        for the menu to return; a zero-interval timer started from Python does not, and fires in
+        the menu's own event loop. So the angle is removed a moment later, by when that loop,
+        told to stop as the menu closed, has returned. Its vectors and row go with it
+        (removeManualAngleRemains).
+        """
+        angleNodeId = angleNode.GetID()
+        name = angleNode.GetName()
+
+        def removeAngle():
+            removedNode = slicer.mrmlScene.GetNodeByID(angleNodeId)
+            if removedNode is None or slicer.mrmlScene.IsClosing():
+                return
+            slicer.mrmlScene.RemoveNode(removedNode)
+            self.refreshAngleListControls()
+            slicer.util.showStatusMessage(_("{name} deleted.").format(name=name), 3000)
+
+        qt.QTimer.singleShot(manualAngleDeleteDelayMs, removeAngle)
+
+    def removeManualAngleOfVector(self, vectorNode):
+        """Delete the manual angle of a vector deleted on its own, such as by Slicer's own Delete
+        in the vector's menu or in the Data module: an angle is drawn from its two vectors, so it
+        goes, and its other vector and row with it. A vector of an angle still being placed has
+        no angle yet, and one removed with its angle finds the angle already gone."""
+        number = vectorNode.GetAttribute("ManualAngleNumber")
+        angleNodeIds = [node.GetID() for node in self.manualAngleNodes(vectorNode.GetAttribute("OutputSetId"))
+                        if number and node.GetAttribute("ManualAngleNumber") == number]
+
+        def removeAngles():
+            for angleNodeId in angleNodeIds:
+                angleNode = slicer.mrmlScene.GetNodeByID(angleNodeId)
+                if angleNode is not None and not slicer.mrmlScene.IsClosing():
+                    slicer.mrmlScene.RemoveNode(angleNode)
+
+        if angleNodeIds:
+            qt.QTimer.singleShot(0, removeAngles)
+
+    def removeManualAngleRemains(self, angleNode):
+        """Remove the table row and the vectors of a manual angle that has been deleted, by
+        Delete angle or by Slicer's own Delete, in a view's menu or the Data module. The vectors
+        are removed once the removal of the angle is over."""
+        number = angleNode.GetAttribute("ManualAngleNumber")
+        outputSetId = angleNode.GetAttribute("OutputSetId")
+        tableNode = self.junctionAnglesTableNode(outputSetId)
+        if tableNode is not None and number:
+            self.logic.removeManualAngleRow(tableNode, int(number))
+        vectorIds = [node.GetID() for node in slicer.util.getNodesByClass("vtkMRMLMarkupsLineNode")
+                     if node.GetAttribute(manualVectorAttributeName) == "1"
+                     and node.GetAttribute("ManualAngleNumber") == number and node.GetAttribute("OutputSetId") == outputSetId]
+
+        def removeVectors():
+            for vectorId in vectorIds:
+                vectorNode = slicer.mrmlScene.GetNodeByID(vectorId)
+                if vectorNode is not None:
+                    slicer.mrmlScene.RemoveNode(vectorNode)
+
+        if vectorIds:
+            qt.QTimer.singleShot(0, removeVectors)
+
+    def adoptManualAngles(self, previousOutputSetId, outputSetId):
+        """Carry the manual angles of the previous output into a new computation.
+
+        A manual angle is not computed, so computing again keeps it: its rows move to the new
+        table, its colors to the new angle range, and the display options of the new output
+        drive it. A table left with no rows, one made for manual angles before anything was
+        computed, is removed.
+        """
+        angleNodes = self.manualAngleNodes(previousOutputSetId) if previousOutputSetId else []
+        previousTableNode = self.junctionAnglesTableNode(previousOutputSetId)
+        colorRange = self.manualColorRange(outputSetId)
+        vectorIds = list(self._manualPlacement["vectorIds"]) if self._manualPlacement else []
+        for angleNode in angleNodes:
+            if previousTableNode is not None:
+                self.logic.removeManualAngleRow(previousTableNode, int(angleNode.GetAttribute("ManualAngleNumber")))
+            vectorIds += [vectorNode.GetID() for vectorNode in self.manualVectorNodes(angleNode) if vectorNode is not None]
+            angleNode.SetAttribute("OutputSetId", outputSetId)
+            angleNode.SetAttribute("ColorRangeMinimum", str(colorRange[0]))
+            angleNode.SetAttribute("ColorRangeMaximum", str(colorRange[1]))
+            self.refreshAngleValue(angleNode)
+        for vectorId in vectorIds:
+            vectorNode = slicer.mrmlScene.GetNodeByID(vectorId)
+            if vectorNode is not None:
+                vectorNode.SetAttribute("OutputSetId", outputSetId)
+        for angleNode in angleNodes:
+            self.writeManualAngleRow(angleNode)
+        if angleNodes and previousTableNode is not None and previousTableNode.GetTable().GetNumberOfRows() == 0:
+            slicer.mrmlScene.RemoveNode(previousTableNode)
 
     def _createSubjectHierarchyFolderNode(self, label, parentFolderId=None):
         shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
@@ -1347,8 +1982,8 @@ class CenterlineJunctionAnglesWidget(ScriptedLoadableModuleWidget, VTKObservatio
 
 
 def registerSubjectHierarchyPlugin():
-    """Offer to add an angle to the angle list or take it out, and to hide it or show it again,
-    from its right-click menus."""
+    """Offer to add an angle to the angle list or take it out, to hide it or show it again, and
+    to delete a manual angle, from their right-click menus."""
     pluginHandler = slicer.qSlicerSubjectHierarchyPluginHandler.instance()
     if any(plugin.name == subjectHierarchyPluginName for plugin in pluginHandler.allPlugins()):
         return
@@ -1363,7 +1998,9 @@ class CenterlineJunctionAnglesSubjectHierarchyPlugin:
     """Add a junction angle to the angle list or take it out, and hide it or show it again,
     from its right-click menus: on the angle in a 3D view (its label, in Slicer 5.13, while
     the vectors are hidden) and on its item in the Data module. A hidden angle is not drawn,
-    so it is shown again from the Data module."""
+    so it is shown again from the Data module. A manual angle can also be deleted from the
+    menus of its two vectors, which are what can be clicked of it while the vectors are shown;
+    its own menus have Slicer's Delete for that."""
 
     # Lets qSlicerSubjectHierarchyScriptedPlugin find this class in the module file.
     filePath = __file__
@@ -1382,6 +2019,7 @@ class CenterlineJunctionAnglesSubjectHierarchyPlugin:
              lambda widget, node: widget.setAngleListed(node, False)),
             ("HideAngleAction", _("Hide angle"), lambda widget, node: widget.setAngleHidden(node, True)),
             ("ShowAngleAction", _("Show angle"), lambda widget, node: widget.setAngleHidden(node, False)),
+            ("DeleteManualAngleAction", _("Delete angle"), lambda widget, node: widget.deleteManualAngle(node)),
         )
         for menu in ("item", "view"):
             for name, text, apply in self._actionDefinitions:
@@ -1417,9 +2055,17 @@ class CenterlineJunctionAnglesSubjectHierarchyPlugin:
         display = node.GetDisplayNode() if isAngle else None
         hidden = (isAngle and node.GetAttribute(hiddenAngleAttributeName) == "1"
                   and not (display and display.GetVisibility()))
-        self._angleNodeIds[menu] = node.GetID() if isAngle else None
+        # A computed angle is a result of the centerline, which computing again gives back, so it
+        # is hidden rather than deleted. A manual angle is deleted from its own menus by Slicer's
+        # Delete, which takes its vectors and row with it; Delete angle is offered on its vectors,
+        # whose menu is the one there is while the vectors are shown and the angle is locked.
+        manualAngle = None
+        if node is not None and node.GetAttribute(manualVectorAttributeName) == "1":
+            manualAngle = node.GetNodeReference(manualAngleReferenceRole)
+        self._angleNodeIds[menu] = node.GetID() if isAngle else (manualAngle.GetID() if manualAngle else None)
         for name, visible in (("AddToAngleListAction", isAngle and not listed), ("RemoveFromAngleListAction", listed),
-                              ("HideAngleAction", isAngle and not hidden), ("ShowAngleAction", hidden)):
+                              ("HideAngleAction", isAngle and not hidden), ("ShowAngleAction", hidden),
+                              ("DeleteManualAngleAction", manualAngle is not None)):
             self._actions[(menu, name)].visible = visible
 
     def applyToAngle(self, menu, apply):
@@ -1986,7 +2632,109 @@ class CenterlineJunctionAnglesLogic(ScriptedLoadableModuleLogic):
         for columnName in ["Branch1OutOfPlaneAngleDegrees", "Branch2OutOfPlaneAngleDegrees"]:
             tableNode.SetColumnDescription(columnName, _("Angle between the branch and the bifurcation plane"))
         self.editedColumn(tableNode)
+        self.manualColumns(tableNode)
         tableNode.GetTable().Modified()
+
+    @staticmethod
+    def manualColumns(tableNode):
+        """The columns of a junction angles table that a manual angle fills, added where missing,
+        empty on every row the module computed: 0 for the number of a manual angle, no name, and
+        no vector positions (NaN). A table from an older version has none until a manual angle
+        is added to it."""
+        table = tableNode.GetTable()
+        numberOfRows = table.GetNumberOfRows()
+        columns = {}
+        for columnName, kind, description in manualColumnDefinitions:
+            column = table.GetColumnByName(columnName)
+            if column is None:
+                if kind == "number":
+                    column = vtk.vtkIntArray()
+                    column.SetNumberOfValues(numberOfRows)
+                    column.Fill(0)
+                elif kind == "name":
+                    column = vtk.vtkStringArray()
+                    column.SetNumberOfValues(numberOfRows)
+                else:
+                    column = vtk.vtkDoubleArray()
+                    column.SetNumberOfComponents(3)
+                    for componentIndex, componentName in enumerate("RAS"):
+                        column.SetComponentName(componentIndex, componentName)
+                    column.SetNumberOfTuples(numberOfRows)
+                    column.Fill(float("nan"))
+                column.SetName(columnName)
+                table.AddColumn(column)
+                tableNode.SetColumnDescription(columnName, _(description))
+                if kind == "position":
+                    tableNode.SetColumnUnitLabel(columnName, "mm")
+            columns[columnName] = column
+        return columns
+
+    @staticmethod
+    def manualAngleGeometry(positions):
+        """Vertex and angle of a manual angle from the start and end of its two vectors.
+
+        The angle is between the two vectors as drawn, each from its start to its end, in
+        degrees, and NaN where a vector has no length. The vertex is midway between the starts.
+        """
+        start1, end1, start2, end2 = positions
+        vertex = [(start1[i] + start2[i]) / 2.0 for i in range(3)]
+        directions = [[end[i] - start[i] for i in range(3)] for start, end in ((start1, end1), (start2, end2))]
+        if min(vtk.vtkMath.Norm(direction) for direction in directions) <= minimumVectorLength:
+            return vertex, float("nan")
+        return vertex, math.degrees(vtk.vtkMath.AngleBetweenVectors(*directions))
+
+    @staticmethod
+    def manualAngleRowIndex(tableNode, number):
+        """The row of a table that holds manual angle 'number', or None."""
+        column = tableNode.GetTable().GetColumnByName("ManualAngle")
+        if column is None:
+            return None
+        for rowIndex in range(column.GetNumberOfTuples()):
+            if column.GetValue(rowIndex) == number:
+                return rowIndex
+        return None
+
+    def writeManualAngleRow(self, tableNode, number, name, positions):
+        """Write the row of a manual angle in a junction angles table, added the first time.
+
+        A manual angle measures no bifurcation, so every column of a bifurcation is -1 or empty
+        on its row, and its plane angles are NaN, as it has no bifurcation plane. Its
+        JunctionPosition is the vertex its arc is drawn at, midway between the two starts.
+        Returns the row index.
+        """
+        table = tableNode.GetTable()
+        self.manualColumns(tableNode)
+        self.editedColumn(tableNode)
+        vertex, angleDegrees = self.manualAngleGeometry(positions)
+        rowIndex = self.manualAngleRowIndex(tableNode, number)
+        if rowIndex is None:
+            rowIndex = table.GetNumberOfRows()
+            table.InsertNextBlankRow()
+        values = {"BifurcationGroupId": -1, "JunctionDegree": -1, "Branch1GroupId": -1, "Branch2GroupId": -1,
+                  "BranchOrder": -1, "Branch1Order": -1, "Branch2Order": -1, "Branch1Role": "", "Branch2Role": "",
+                  "JunctionPosition": vertex, "AngleDegrees": angleDegrees,
+                  "InPlaneAngleDegrees": float("nan"), "Branch1OutOfPlaneAngleDegrees": float("nan"),
+                  "Branch2OutOfPlaneAngleDegrees": float("nan"), editedColumnName: 0,
+                  "ManualAngle": number, "Name": name,
+                  "Vector1Start": positions[0], "Vector1End": positions[1],
+                  "Vector2Start": positions[2], "Vector2End": positions[3]}
+        for columnName, value in values.items():
+            column = table.GetColumnByName(columnName)
+            if column is None:
+                continue
+            if isinstance(value, list):
+                column.SetTuple3(rowIndex, *value)
+            else:
+                column.SetValue(rowIndex, value)
+        table.Modified()
+        return rowIndex
+
+    def removeManualAngleRow(self, tableNode, number):
+        """Remove the row of manual angle 'number' from a table, where it has one."""
+        rowIndex = self.manualAngleRowIndex(tableNode, number)
+        if rowIndex is not None:
+            tableNode.GetTable().RemoveRow(rowIndex)
+            tableNode.GetTable().Modified()
 
     @staticmethod
     def editedColumn(tableNode):
@@ -2076,7 +2824,9 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                      self.test_ResetSelectedVector, self.test_ResetLastMovedVector,
                      self.test_AngleLocksFollowVectors, self.test_AngleList, self.test_HiddenAngles,
                      self.test_SnapToCenterline,
-                     self.test_SnapAlongSight, self.test_BranchPolylines,
+                     self.test_SnapAlongSight, self.test_ManualAngle, self.test_ManualAngleCancel,
+                     self.test_ManualAngleKeptOnCompute, self.test_ManualSnapAlongSight,
+                     self.test_BranchPolylines,
                      self.test_VectorControlPointsSurviveDeletion,
                      self.test_VectorMarkupObservationLifetime,
                      self.test_DisplayControls, self.test_DisplayControlsDrawOnce, self.test_DisplaySizes,
@@ -3220,6 +3970,399 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
         self.assertEqual(CenterlineJunctionAnglesWidget.closestPositionOnPolyline([[0.0, 0.0, 0.0]], handle),
                          (None, None))
 
+    @staticmethod
+    def centerlineModel(lines, name="Centerline"):
+        """A centerline model of polylines, one cell each, as Extract Centerline makes them."""
+        points = vtk.vtkPoints()
+        cells = vtk.vtkCellArray()
+        for line in lines:
+            cells.InsertNextCell(len(line))
+            for position in line:
+                cells.InsertCellPoint(points.InsertNextPoint(position))
+        polyData = vtk.vtkPolyData()
+        polyData.SetPoints(points)
+        polyData.SetLines(cells)
+        modelNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", name)
+        modelNode.SetAndObservePolyData(polyData)
+        modelNode.CreateDefaultDisplayNodes()
+        return modelNode
+
+    @staticmethod
+    def forkedCenterline():
+        """A trunk along +A to the origin, forking into a left branch along (-1, 1, 0) and a right
+        one along (1, 1, 0), 20 mm long, as two lines from the root that share the trunk."""
+        trunk = [[0.0, float(y), 0.0] for y in range(-20, 0)]
+        left = [[-float(t), float(t), 0.0] for t in range(0, 21)]
+        right = [[float(t), float(t), 0.0] for t in range(0, 21)]
+        return CenterlineJunctionAnglesTest.centerlineModel([trunk + left, trunk + right])
+
+    def placeManualAngle(self, widget, clicks):
+        """Place a manual angle with four clicks as Slicer's place mode does: each click defines a
+        point of the vector being placed, and place mode is left once that vector has both."""
+        interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+        selectionNode = slicer.app.applicationLogic().GetSelectionNode()
+        widget.ui.addManualAngleButton.click()
+        self.assertTrue(widget.ui.addManualAngleButton.checked)
+        for vectorIndex in range(2):
+            self.assertEqual(interactionNode.GetCurrentInteractionMode(), interactionNode.Place)
+            self.assertFalse(interactionNode.GetPlaceModePersistence())
+            vectorNode = slicer.mrmlScene.GetNodeByID(selectionNode.GetActivePlaceNodeID())
+            self.assertEqual(vectorNode.GetAttribute("ManualVectorIndex"), str(vectorIndex + 1))
+            for click in clicks[2 * vectorIndex:2 * vectorIndex + 2]:
+                vectorNode.AddControlPoint(vtk.vtkVector3d(click))
+            interactionNode.SwitchToViewTransformMode()
+            slicer.app.processEvents()
+        self.assertFalse(widget.ui.addManualAngleButton.checked)
+        angleNodes = [node for node in slicer.util.getNodesByClass("vtkMRMLMarkupsAngleNode")
+                      if node.GetAttribute(manualAngleAttributeName) == "1"]
+        return max(angleNodes, key=lambda node: int(node.GetAttribute("ManualAngleNumber")))
+
+    def assertPosition(self, actual, expected, places=6):
+        for actualCoordinate, expectedCoordinate in zip(actual, expected):
+            self.assertAlmostEqual(actualCoordinate, expectedCoordinate, places=places)
+
+    def test_ManualAngle(self):
+        """A manual angle is placed with four clicks that snap anywhere on the centerline, measured
+        as drawn, written in the table, followed when its vectors are dragged, renamed with its
+        vectors and its row, and deleted with them."""
+        interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+        interactionNode.SetPlaceModePersistence(1)
+        widget = CenterlineJunctionAnglesWidget()
+        # Snapping is through space here; along the line of sight is test_ManualSnapAlongSight.
+        widget.interactingSightDirection = lambda position: None
+        plugin = slicer.qSlicerSubjectHierarchyScriptedPlugin(None)
+        try:
+            self.assertFalse(widget.ui.addManualAngleButton.enabled)
+            centerlineNode = self.forkedCenterline()
+            widget.ui.inputSelector.setCurrentNode(centerlineNode)
+            self.assertTrue(widget.ui.addManualAngleButton.enabled)
+            # The trunk and the step into the fork are in both lines, and are kept once.
+            self.assertEqual(len(widget.centerlineSegments(centerlineNode)[0]), 20 + 20 + 20)
+            widget.ui.snapToCenterline.checked = True
+            # Every click is off the centerline. The first vector runs up the trunk, the second
+            # out along the right branch, so the angle is 45 degrees.
+            angleNode = self.placeManualAngle(widget, [[0.3, -10.0, 0.4], [0.2, -2.0, -0.3],
+                                                       [5.0, 5.4, 0.0], [12.0, 12.6, 0.5]])
+            self.assertEqual(angleNode.GetName(), "Manual angle 1")
+            self.assertEqual(interactionNode.GetCurrentInteractionMode(), interactionNode.ViewTransform)
+            self.assertTrue(interactionNode.GetPlaceModePersistence())
+            vector1, vector2 = widget.manualVectorNodes(angleNode)
+            self.assertEqual((vector1.GetName(), vector2.GetName()), ("Manual angle 1: vector 1", "Manual angle 1: vector 2"))
+            snapped = [[0.0, -10.0, 0.0], [0.0, -2.0, 0.0], [5.2, 5.2, 0.0], [12.3, 12.3, 0.0]]
+            for vectorNode, (start, end) in ((vector1, snapped[0:2]), (vector2, snapped[2:4])):
+                self.assertPosition(vectorNode.GetNthControlPointPositionWorld(0), start)
+                self.assertPosition(vectorNode.GetNthControlPointPositionWorld(1), end)
+                self.assertTrue(vectorNode.GetFixedNumberOfControlPoints())
+                self.assertFalse(vectorNode.GetLocked())
+                self.assertPosition(vectorNode.GetDisplayNode().GetColor(), manualVectorColor, places=3)
+            self.assertAlmostEqual(angleNode.GetAngleDegrees(), 45.0, places=6)
+            self.assertAlmostEqual(float(angleNode.GetAttribute("AngleDegrees")), 45.0, places=6)
+            # The arc is midway between the starts, its rays parallel to the vectors.
+            self.assertPosition(angleNode.GetNthControlPointPositionWorld(1), [2.6, -2.4, 0.0])
+            self.assertPosition(angleNode.GetNthControlPointPositionWorld(0), [2.6, 5.6, 0.0])
+            self.assertPosition(angleNode.GetNthControlPointPositionWorld(2), [9.7, 4.7, 0.0])
+            self.assertTrue(angleNode.GetLocked())
+
+            # The table is made with the angle, since nothing has been computed, and is the active output.
+            tableNodes = slicer.util.getNodesByClass("vtkMRMLTableNode")
+            self.assertEqual(len(tableNodes), 1)
+            tableNode = tableNodes[0]
+            self.assertEqual(widget._parameterNode.GetParameter("ActiveOutputSetId"), tableNode.GetAttribute("OutputSetId"))
+            for node in (angleNode, vector1, vector2):
+                self.assertEqual(node.GetAttribute("OutputSetId"), tableNode.GetAttribute("OutputSetId"))
+            table = tableNode.GetTable()
+            self.assertEqual(table.GetNumberOfRows(), 1)
+            self.assertEqual(table.GetColumnByName("ManualAngle").GetValue(0), 1)
+            self.assertEqual(table.GetColumnByName("Name").GetValue(0), "Manual angle 1")
+            self.assertAlmostEqual(table.GetValueByName(0, "AngleDegrees").ToDouble(), 45.0, places=6)
+            self.assertEqual(table.GetValueByName(0, "BifurcationGroupId").ToInt(), -1)
+            self.assertTrue(math.isnan(table.GetValueByName(0, "InPlaneAngleDegrees").ToDouble()))
+            self.assertPosition(table.GetColumnByName("JunctionPosition").GetTuple3(0), [2.6, -2.4, 0.0])
+            for columnName, position in zip(("Vector1Start", "Vector1End", "Vector2Start", "Vector2End"), snapped):
+                self.assertPosition(table.GetColumnByName(columnName).GetTuple3(0), position)
+
+            # A dragged end snaps to any branch, here the left one although the vector started on
+            # the right, and the table follows once the handle is let go.
+            vector2.GetDisplayNode().SetActiveComponent(slicer.vtkMRMLMarkupsDisplayNode.ComponentControlPoint, 1)
+            vector2.InvokeEvent(slicer.vtkMRMLMarkupsNode.PointStartInteractionEvent)
+            vector2.SetNthControlPointPosition(1, -15.0, 14.0, 0.3)
+            self.assertPosition(vector2.GetNthControlPointPositionWorld(1), [-14.5, 14.5, 0.0])
+            dragged = math.degrees(math.atan2(19.7, 9.3))
+            self.assertAlmostEqual(angleNode.GetAngleDegrees(), dragged, places=6)
+            self.assertAlmostEqual(table.GetValueByName(0, "AngleDegrees").ToDouble(), 45.0, places=6)
+            vector2.InvokeEvent(slicer.vtkMRMLMarkupsNode.PointEndInteractionEvent)
+            self.assertAlmostEqual(table.GetValueByName(0, "AngleDegrees").ToDouble(), dragged, places=6)
+            self.assertPosition(table.GetColumnByName("Vector2End").GetTuple3(0), [-14.5, 14.5, 0.0])
+            # However far from the centerline it is carried, a point snaps back to it.
+            vector1.SetNthControlPointPosition(0, 0.0, -60.0, 30.0)
+            self.assertPosition(vector1.GetNthControlPointPositionWorld(0), [0.0, -20.0, 0.0])
+            # With snapping off a point stays where it is put.
+            widget.ui.snapToCenterline.checked = False
+            vector1.SetNthControlPointPosition(0, 1.0, -10.0, 0.0)
+            self.assertPosition(vector1.GetNthControlPointPositionWorld(0), [1.0, -10.0, 0.0])
+            self.assertPosition(table.GetColumnByName("Vector1Start").GetTuple3(0), [1.0, -10.0, 0.0])
+            widget.ui.snapToCenterline.checked = True
+
+            # Renaming the angle in the Data module renames its vectors and its row.
+            angleNode.SetName("Right branch")
+            self.assertEqual(vector2.GetName(), "Right branch: vector 2")
+            self.assertEqual(table.GetColumnByName("Name").GetValue(0), "Right branch")
+
+            # A second manual angle is numbered on, into the same table.
+            secondNode = self.placeManualAngle(widget, [[0.0, -10.0, 0.0], [0.0, -2.0, 0.0],
+                                                        [-5.0, 5.0, 0.0], [-12.0, 12.0, 0.0]])
+            self.assertEqual(secondNode.GetName(), "Manual angle 2")
+            self.assertAlmostEqual(secondNode.GetAngleDegrees(), 45.0, places=6)
+            self.assertEqual(table.GetNumberOfRows(), 2)
+
+            # Delete angle is in the menus of a manual angle's vectors; the angle's own menus have
+            # Slicer's Delete. It deletes the angle, both vectors and the row, once the event that
+            # asked for it is over: a view's menu is shown from inside the clicked markup's menu
+            # event, and a node removed while that runs is freed under it.
+            self.assertTrue(plugin.setPythonSource(CenterlineJunctionAnglesSubjectHierarchyPlugin.filePath))
+            menuPlugin = plugin.self()
+            menuPlugin.widget = widget
+            shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+            menuPlugin.showContextMenuActionsForItem(shNode.GetItemByDataNode(secondNode))
+            self.assertEqual({action.objectName for action in menuPlugin.itemContextMenuActions() if action.visible},
+                             {"AddToAngleListAction", "HideAngleAction"})
+            secondVectors = widget.manualVectorNodes(secondNode)
+            menuPlugin.showViewContextMenuActionsForItem(shNode.GetItemByDataNode(secondVectors[1]), {})
+            actions = {action.objectName: action for action in menuPlugin.viewContextMenuActions() if action.visible}
+            self.assertEqual(set(actions), {"DeleteManualAngleAction"})
+            actions["DeleteManualAngleAction"].trigger()
+            for node in [secondNode] + secondVectors:
+                self.assertIsNotNone(node.GetScene())
+            deadline = time.time() + 2.0
+            while secondNode.GetScene() is not None and time.time() < deadline:
+                slicer.app.processEvents()
+                time.sleep(0.01)
+            slicer.app.processEvents()
+            for node in [secondNode] + secondVectors:
+                self.assertIsNone(node.GetScene())
+            self.assertEqual(table.GetNumberOfRows(), 1)
+            self.assertEqual(table.GetColumnByName("Name").GetValue(0), "Right branch")
+            # The manual angles sit in a folder of their own.
+            self.assertEqual(shNode.GetItemName(shNode.GetItemParent(shNode.GetItemByDataNode(angleNode))), "Manual angles")
+
+            # A vector deleted on its own, as by Slicer's Delete in its menu, takes its angle, the
+            # other vector and the row with it.
+            thirdNode = self.placeManualAngle(widget, [[0.0, -10.0, 0.0], [0.0, -2.0, 0.0],
+                                                       [-5.0, 5.0, 0.0], [-12.0, 12.0, 0.0]])
+            thirdVectors = widget.manualVectorNodes(thirdNode)
+            self.assertEqual(table.GetNumberOfRows(), 2)
+            slicer.mrmlScene.RemoveNode(thirdVectors[0])
+            slicer.app.processEvents()
+            slicer.app.processEvents()
+            for node in [thirdNode] + thirdVectors:
+                self.assertIsNone(node.GetScene())
+            self.assertEqual(table.GetNumberOfRows(), 1)
+
+            # Deleting the angle some other way takes its vectors and its row with it.
+            slicer.mrmlScene.RemoveNode(angleNode)
+            slicer.app.processEvents()
+            self.assertIsNone(vector1.GetScene())
+            self.assertIsNone(vector2.GetScene())
+            self.assertEqual(table.GetNumberOfRows(), 0)
+            # With every manual angle gone, numbering starts again.
+            self.assertEqual(widget.nextManualAngleNumber(), 1)
+        finally:
+            interactionNode.SetPlaceModePersistence(0)
+            widget.cleanup()
+
+    def test_ManualAngleCancel(self):
+        """Leaving place mode before both vectors are placed, or clicking the button again, cancels
+        the manual angle and leaves nothing behind."""
+        interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+        selectionNode = slicer.app.applicationLogic().GetSelectionNode()
+        widget = CenterlineJunctionAnglesWidget()
+        messages = []
+        infoDisplay = slicer.util.infoDisplay
+        slicer.util.infoDisplay = lambda message, *args, **kwargs: messages.append(message)
+        try:
+            # Without a centerline there is nothing to snap to, so the button says so.
+            widget.startManualAngle()
+            self.assertEqual(len(messages), 1)
+            self.assertIsNone(widget._manualPlacement)
+            self.assertFalse(widget.ui.addManualAngleButton.checked)
+
+            widget.ui.inputSelector.setCurrentNode(self.forkedCenterline())
+            widget.ui.showVectors.checked = False
+            widget.ui.addManualAngleButton.click()
+            # The vectors are shown, since a manual angle is placed and edited by them.
+            self.assertTrue(widget.ui.showVectors.checked)
+            self.assertEqual(widget.ui.addManualAngleButton.text, "Cancel manual angle")
+            vectorNode = slicer.mrmlScene.GetNodeByID(selectionNode.GetActivePlaceNodeID())
+            vectorNode.AddControlPoint(vtk.vtkVector3d(0.0, -5.0, 0.0))
+            # Escape leaves place mode with the vector unfinished.
+            interactionNode.SwitchToViewTransformMode()
+            slicer.app.processEvents()
+            self.assertIsNone(widget._manualPlacement)
+            self.assertFalse(widget.ui.addManualAngleButton.checked)
+            self.assertEqual(widget.ui.addManualAngleButton.text, "Add manual angle")
+            self.assertFalse([node for node in slicer.util.getNodesByClass("vtkMRMLMarkupsNode")
+                              if node.GetAttribute("CenterlineJunctionAngles") == "1"])
+            self.assertFalse(slicer.util.getNodesByClass("vtkMRMLTableNode"))
+
+            # Clicking the button again cancels too, after the first vector.
+            widget.ui.addManualAngleButton.click()
+            vectorNode = slicer.mrmlScene.GetNodeByID(selectionNode.GetActivePlaceNodeID())
+            vectorNode.AddControlPoint(vtk.vtkVector3d(0.0, -5.0, 0.0))
+            vectorNode.AddControlPoint(vtk.vtkVector3d(0.0, -1.0, 0.0))
+            interactionNode.SwitchToViewTransformMode()
+            slicer.app.processEvents()
+            self.assertEqual(interactionNode.GetCurrentInteractionMode(), interactionNode.Place)
+            widget.ui.addManualAngleButton.click()
+            self.assertEqual(interactionNode.GetCurrentInteractionMode(), interactionNode.ViewTransform)
+            self.assertIsNone(widget._manualPlacement)
+            self.assertFalse([node for node in slicer.util.getNodesByClass("vtkMRMLMarkupsNode")
+                              if node.GetAttribute("CenterlineJunctionAngles") == "1"])
+        finally:
+            slicer.util.infoDisplay = infoDisplay
+            widget.cleanup()
+
+    def test_ManualAngleKeptOnCompute(self):
+        """Computing the angles keeps the manual angles, in the new table and colors; the display
+        options treat a manual angle as an angle of no branch order or pair type, and its vectors
+        as vectors."""
+        widget = CenterlineJunctionAnglesWidget()
+        widget.interactingSightDirection = lambda position: None
+        try:
+            widget.ui.inputSelector.setCurrentNode(self.forkedCenterline())
+            angleNode = self.placeManualAngle(widget, [[0.0, -10.0, 0.0], [0.0, -2.0, 0.0],
+                                                       [5.0, 5.0, 0.0], [12.0, 12.0, 0.0]])
+            firstTableNode = slicer.util.getNodesByClass("vtkMRMLTableNode")[0]
+            firstOutputSetId = firstTableNode.GetAttribute("OutputSetId")
+            self.assertEqual(angleNode.GetAttribute("ColorRangeMinimum"), "0.0")
+
+            # Compute, as onApplyButton does it, from bifurcation vectors rather than a centerline.
+            widget.logic._bifurcationVectors = self.createBifurcationVectors()
+            junctionAngles = widget.logic.processJunctionAngles()
+            for junctionAngle in junctionAngles:
+                junctionAngle["branchOrder"] = 1
+            tableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode", "Junction angles")
+            outputSetId = tableNode.GetID()
+            tableNode.SetAttribute("CenterlineJunctionAngles", "1")
+            tableNode.SetAttribute("OutputSetId", outputSetId)
+            widget.releaseVectorObservations()
+            widget._parameterNode.SetParameter("ActiveOutputSetId", outputSetId)
+            widget.logic.populateJunctionAnglesTable(tableNode, junctionAngles)
+            widget._createJunctionAngleGroupComponents(junctionAngles, widget.logic._bifurcationVectors,
+                                                       widget._createSubjectHierarchyFolderNode("Annotations"), outputSetId)
+            widget.adoptManualAngles(firstOutputSetId, outputSetId)
+            widget.refreshBranchOrderControls()
+            widget.applyDisplayControls()
+
+            # The table made for the manual angle alone is gone, and the row is in the new one.
+            self.assertIsNone(firstTableNode.GetScene())
+            table = tableNode.GetTable()
+            self.assertEqual(table.GetNumberOfRows(), 4)
+            self.assertEqual([table.GetColumnByName("ManualAngle").GetValue(rowIndex) for rowIndex in range(4)], [0, 0, 0, 1])
+            self.assertAlmostEqual(table.GetValueByName(3, "AngleDegrees").ToDouble(), 45.0, places=6)
+            vectorNodes = widget.manualVectorNodes(angleNode)
+            for node in [angleNode] + vectorNodes:
+                self.assertEqual(node.GetAttribute("OutputSetId"), outputSetId)
+            # Its colors are mapped over the computed range, 70 to 150 degrees.
+            self.assertAlmostEqual(float(angleNode.GetAttribute("ColorRangeMinimum")), 70.0, places=6)
+            self.assertAlmostEqual(float(angleNode.GetAttribute("ColorRangeMaximum")), 150.0, places=6)
+            # A vector edit after the computation still reaches the row in its new table.
+            vectorNodes[1].SetNthControlPointPosition(1, 2.0, 20.0, 0.0)
+            self.assertAlmostEqual(table.GetValueByName(3, "AngleDegrees").ToDouble(), 45.0, places=6)
+            self.assertPosition(table.GetColumnByName("Vector2End").GetTuple3(3), [11.0, 11.0, 0.0])
+
+            computedNodes = [node for node in self.angleNodesByBranchGroupIdPair(widget).values()
+                             if node.GetAttribute(manualAngleAttributeName) != "1"]
+            self.assertEqual(len(computedNodes), 3)
+
+            def visible(node):
+                return bool(node.GetDisplayNode().GetVisibility())
+
+            # Branch order and pair type are of a bifurcation, which a manual angle has not.
+            for checkbox in widget._branchOrderCheckboxes.values():
+                checkbox.checked = False
+            widget.ui.showParentChild.checked = False
+            widget.ui.showChildChild.checked = False
+            self.assertTrue(visible(angleNode))
+            self.assertFalse(any(visible(node) for node in computedNodes))
+            for checkbox in widget._branchOrderCheckboxes.values():
+                checkbox.checked = True
+            widget.ui.showParentChild.checked = True
+            widget.ui.showChildChild.checked = True
+            # The minimum angle applies.
+            self.assertEqual(widget.filterJunctionAngleAnnotations(50.0), 3)
+            self.assertFalse(visible(angleNode))
+            widget.filterJunctionAngleAnnotations(0.0)
+            self.assertTrue(visible(angleNode))
+            # Its vectors are vectors, in their own color, and follow Vectors.
+            widget.ui.showVectors.checked = False
+            self.assertFalse(any(visible(node) for node in vectorNodes))
+            widget.ui.showVectors.checked = True
+            self.assertTrue(all(visible(node) for node in vectorNodes))
+            widget.ui.manualVectorColorButton.color = qt.QColor.fromRgbF(0.0, 1.0, 0.0)
+            # Qt keeps colors to 16 bits a channel.
+            self.assertPosition(vectorNodes[0].GetDisplayNode().GetColor(), [0.0, 1.0, 0.0], places=3)
+            computedVector = next(node for node in self.vectorNodesByBranchGroupId(widget).values()
+                                  if node.GetAttribute(manualVectorAttributeName) != "1")
+            self.assertPosition(computedVector.GetDisplayNode().GetColor(), bifurcationVectorColor, places=3)
+            self.assertEqual(widget._parameterNode.GetParameter("manualVectorColorButton"), "0.0 1.0 0.0")
+            # It is hidden, listed and locked as a computed angle is.
+            widget.setAngleListed(angleNode, True)
+            widget.onShowOnlyAngleList()
+            self.assertTrue(visible(angleNode))
+            self.assertFalse(any(visible(node) for node in computedNodes))
+            widget.onShowAllAngles()
+            widget.setAngleHidden(angleNode, True)
+            self.assertFalse(visible(angleNode))
+            widget.onUnhideAllAngles()
+            self.assertTrue(visible(angleNode))
+            widget.ui.showVectors.checked = False
+            self.assertEqual(bool(angleNode.GetLocked()), not widget.labelInteractionAvailable)
+            # Reset selected vector never takes a manual vector, which has nowhere to go back to.
+            vectorNodes[0].GetDisplayNode().SetActiveComponent(slicer.vtkMRMLMarkupsDisplayNode.ComponentControlPoint, 0)
+            self.assertNotIn(widget.vectorToReset(), vectorNodes)
+        finally:
+            widget.cleanup()
+
+    def test_ManualSnapAlongSight(self):
+        """Over the whole centerline, aiming picks the vessel under the cursor, and of two under
+        it the nearer, rather than the part nearest in space."""
+        # Looking along +S from the handle at the origin: a line 1 mm to the side at the depth
+        # of the handle, and two lines across the line of sight, 30 and 50 mm away.
+        near = [[1.0, -5.0 + index, 0.2] for index in range(11)]
+        behind = [[-5.0 + index, 0.0, 30.0] for index in range(11)]
+        farther = [[-5.0 + index, 0.0, 50.0] for index in range(11)]
+        widget = CenterlineJunctionAnglesWidget()
+        try:
+            centerlineNode = self.centerlineModel([near, behind, farther])
+            widget.ui.inputSelector.setCurrentNode(centerlineNode)
+            segments = widget.centerlineSegments(centerlineNode)
+            self.assertPosition(widget.closestCenterlinePosition(segments, [0.0, 0.0, 0.0]), [1.0, 0.0, 0.2])
+            self.assertPosition(widget.closestCenterlinePosition(segments, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                                [0.0, 0.0, 30.0])
+            # As a manual vector is placed, its point is snapped so, and stays a preview.
+            widget.interactingSightDirection = lambda position: [0.0, 0.0, 1.0]
+            widget.pointerInSliceView = lambda: False
+            vectorNode = widget._createManualVectorMarkup("Manual angle 1", 1, 1, "")
+            widget.observeVectorMarkup(vectorNode)
+            vectorNode.AddControlPoint(vtk.vtkVector3d(0.0, 0.0, 0.0))
+            vectorNode.SetNthControlPointPositionWorld(0, [0.0, 0.1, 0.0], slicer.vtkMRMLMarkupsNode.PositionPreview)
+            self.assertPosition(vectorNode.GetNthControlPointPositionWorld(0), [0.0, 0.0, 30.0])
+            self.assertEqual(vectorNode.GetNthControlPointPositionStatus(0), slicer.vtkMRMLMarkupsNode.PositionPreview)
+            # Over a slice view the point is on the slice, so the part nearest in space is taken.
+            widget.pointerInSliceView = lambda: True
+            vectorNode.SetNthControlPointPositionWorld(0, [0.0, 0.0, 0.0])
+            self.assertPosition(vectorNode.GetNthControlPointPositionWorld(0), [1.0, 0.0, 0.2])
+            # A centerline under a transform is snapped to where it is drawn.
+            transformNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+            matrix = vtk.vtkMatrix4x4()
+            matrix.SetElement(0, 3, 100.0)
+            transformNode.SetMatrixTransformToParent(matrix)
+            centerlineNode.SetAndObserveTransformNodeID(transformNode.GetID())
+            vectorNode.SetNthControlPointPositionWorld(0, [100.0, 0.0, 0.0])
+            self.assertPosition(vectorNode.GetNthControlPointPositionWorld(0), [101.0, 0.0, 0.2])
+        finally:
+            widget.cleanup()
+
     def test_BranchPolylines(self):
         """Each branch group gives one curve, its longest tract; bifurcation regions give none."""
         splitCenterlines = vtk.vtkPolyData()
@@ -3286,7 +4429,7 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
             self.assertFalse(widget._observedVectorMarkupIds)
             callbacks = (widget._vectorMarkupModifiedCallback, widget._vectorInteractionStartedCallback,
                          widget._vectorInteractionEndedCallback, widget._anglePointPositionUndefinedCallback,
-                         widget._angleDisplayModifiedCallback)
+                         widget._angleDisplayModifiedCallback, widget._manualAngleModifiedCallback)
             self.assertFalse(widget._observedAngleMarkupIds)
             self.assertFalse([observation for observation in widget.Observations if observation[2] in callbacks])
         finally:
@@ -3640,11 +4783,17 @@ class CenterlineJunctionAnglesTest(ScriptedLoadableModuleTest):
                           "Branch1GroupId", "Branch2GroupId", "BranchOrder", "Branch1Order", "Branch2Order",
                           "Branch1Role", "Branch2Role",
                           "AngleDegrees", "InPlaneAngleDegrees",
-                          "Branch1OutOfPlaneAngleDegrees", "Branch2OutOfPlaneAngleDegrees", "Edited"])
-        self.assertEqual(table.GetColumnByName("JunctionPosition").GetNumberOfComponents(), 3)
-        # Nothing has been corrected yet.
+                          "Branch1OutOfPlaneAngleDegrees", "Branch2OutOfPlaneAngleDegrees", "Edited",
+                          "ManualAngle", "Name", "Vector1Start", "Vector1End", "Vector2Start", "Vector2End"])
+        for columnName in ("JunctionPosition", "Vector1Start", "Vector1End", "Vector2Start", "Vector2End"):
+            self.assertEqual(table.GetColumnByName(columnName).GetNumberOfComponents(), 3)
+        # Nothing has been corrected yet, and the module computed every row.
         self.assertEqual([table.GetValueByName(rowIndex, "Edited").ToInt()
                           for rowIndex in range(table.GetNumberOfRows())], [0, 0, 0])
+        for rowIndex in range(table.GetNumberOfRows()):
+            self.assertEqual(table.GetColumnByName("ManualAngle").GetValue(rowIndex), 0)
+            self.assertEqual(table.GetColumnByName("Name").GetValue(rowIndex), "")
+            self.assertTrue(all(math.isnan(value) for value in table.GetColumnByName("Vector2End").GetTuple3(rowIndex)))
         for rowIndex in range(table.GetNumberOfRows()):
             junctionAngle = junctionAngles[rowIndex]
             self.assertEqual(table.GetValueByName(rowIndex, "BifurcationGroupId").ToInt(),
@@ -3813,6 +4962,26 @@ movedVectorTolerance = 1e-4
 directionDependentColumnNames = ("AngleDegrees", "InPlaneAngleDegrees",
                                  "Branch1OutOfPlaneAngleDegrees", "Branch2OutOfPlaneAngleDegrees")
 editedColumnName = "Edited"
+# A manual angle, and each of its two vectors, carry the first or the second attribute set to "1"
+manualAngleAttributeName = "CenterlineJunctionManualAngle"
+manualVectorAttributeName = "CenterlineJunctionManualVector"
+# Node reference roles that tie a manual angle to its two vectors, and each vector to its angle
+manualVectorReferenceRoles = ("manualVector1", "manualVector2")
+manualAngleReferenceRole = "manualAngle"
+# Subject hierarchy attribute of the folder that holds the manual angles
+manualAngleFolderAttributeName = "CenterlineJunctionManualAngles"
+# How long Delete angle waits before removing the angle, for the right-click menu it was
+# chosen from to have returned (deleteManualAngle)
+manualAngleDeleteDelayMs = 100
+# Columns of the results table that a manual angle fills: name, kind, and description
+manualColumnDefinitions = (
+    ("ManualAngle", "number", "0 on a row the module computed; on the row of a manual angle, its number"),
+    ("Name", "name", "Name of the manual angle, as in the Data module; empty on a row the module computed"),
+    ("Vector1Start", "position", "Start of the first vector of a manual angle (RAS)"),
+    ("Vector1End", "position", "End of the first vector of a manual angle (RAS)"),
+    ("Vector2Start", "position", "Start of the second vector of a manual angle (RAS)"),
+    ("Vector2End", "position", "End of the second vector of a manual angle (RAS)"),
+)
 # Points of a branch centerline stored on a vector, enough to snap to a long branch
 maximumStoredBranchPoints = 400
 # Style of the junction angle annotations. The markup control points are drawn this many times longer
@@ -3820,6 +4989,8 @@ maximumStoredBranchPoints = 400
 # the labels of a whole pulmonary artery tree on top of each other; a label keeps its size on the
 # screen, so zooming in separates the labels of a crowded junction.
 bifurcationVectorColor = [1.0, 0.5, 0.0]
+# Cyan, which is not in the Plasma colors of the angles and stands apart from the orange vectors
+manualVectorColor = [0.0, 0.8, 1.0]
 bifurcationVectorLineThickness = 0.5
 bifurcationVectorGlyphScale = 1.2
 bifurcationVectorOpacity = 0.8
